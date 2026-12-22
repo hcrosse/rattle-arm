@@ -2,6 +2,8 @@
 
 Compiles [Rattle](https://github.com/anthropics/rattle) (`.rt`) programs to native ARM64 executables (macOS Mach-O with built-in ad-hoc SHA-256 signing, and static Linux ELF64) with zero external Rust dependencies, plus a standalone AnTT-checked AArch64 ISA/compiler proof (`arm64-model/`).
 
+**Live demo:** [rattle-arm.crosse.dev](https://rattle-arm.crosse.dev) — runs the compiled static `linux-arm64` ELF64 workbench binary natively on AWS Lambda Graviton2.
+
 Uses Anthropic's `antt` + `RattleReference` frontend from [anthropics/rattle](https://github.com/anthropics/rattle), and adapts the `antt nf` → Rattle MIR extraction pattern and interactive workbench endpoints from [southpolesteve/rattle-workers](https://github.com/southpolesteve/rattle-workers).
 
 ## Prerequisites
