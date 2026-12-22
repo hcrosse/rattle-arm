@@ -1,0 +1,8 @@
+/target
+/.tools
+/verification
+/examples/dogfood
+/docs/task-notes
+.DS_Store
+*.o
+*.bin

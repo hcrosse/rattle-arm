@@ -1,0 +1,1585 @@
+-- End-to-end verified compiler refinement proof (`compile_expr_correct`, `compile_stmt_correct`,
+-- `compile_prog_correct`, and `IsCompiledFrom`) connecting the modeled structured AnTT IR
+-- (`Compiler.antt`) to fetched, decoded, and executed AArch64 machine code with zero axioms
+-- and zero holes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from arm64.Bits use
+    add64, movk_insert, movk_lane1, movk_lane2, mul64, orr64, orr64_zero_left, reconstruct_u64,
+    sign_extend, sign_extend_pos, u64, u64_idem, u64_of_lt
+from arm64.Compiler use
+    BinOp, Expr, ExprWF, Prog, ProgWF, SrcState, Stmt, StmtEncodable, StmtSafe, binop_instr,
+    compile_const, compile_expr, compile_prog, compile_stmt, e_binop, e_const, e_if_eq, e_local,
+    eval_binop, eval_binop_lt, eval_expr, eval_expr_lt, eval_prog, eval_prog_exits, eval_stmt,
+    eval_stmt_stopped, example_prog, init_src, op_add, op_and, op_mul, op_or, op_sub, op_udiv,
+    op_xor, prog_stmt, s_assign, s_exit, s_if_zero, s_seq, s_skip, s_write
+from arm64.Instr use
+    B, BCond, CSel, CmpReg, Instr, LdrOff, MovK, MovReg, MovZ, StrOff, Svc, WellFormed, encode,
+    encode_lt
+from arm64.Semantics use
+    CodeAt, CodeMem, code_at_append_left, code_at_append_right, code_at_head, code_at_load,
+    code_at_singleton, code_at_tail, exec_instr, load_code, step_fetch, step_fetch_encoded, steps,
+    steps_add, steps_one, steps_zero, sys_exit_group, sys_write
+from arm64.State use
+    CpuState, Eq, FP, Memory, Ne, Reg, RunStatus, X0, X1, X2, X3, X8, XZR, advance_pc, append_event,
+    empty_mem, ev_exit, ev_write, eval_cond, eval_cond_eq_subs, eval_cond_ne_subs, exited, faulted,
+    init_cpu, read64, read64-write64_same, read64_lt, read64_write64_disjoint, read_byte,
+    read_byte_write64_outside, read_bytes, read_bytes_ext, read_sp, read_sp_reg, read_zr,
+    read_zr_lt, read_zr_write_zr_other, read_zr_write_zr_same, running, subs_flags, write64,
+    write_zr
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Multi-step composition helpers
+
+steps_then : {m n : ℕ} {cm : CodeMem} {s s1 s2 : CpuState}
+    → steps m cm s ≡ s1
+    → steps n cm s1 ≡ s2
+    → steps (m + n) cm s ≡ s2
+steps_then {m} {n} {cm} {s} p q = steps_add m n cm s ∙ ap (steps n cm) p ∙ q
+
+steps_then_one : {m : ℕ} {cm : CodeMem} {s s1 s2 : CpuState}
+    → steps m cm s ≡ s1
+    → step_fetch cm s1 ≡ s2
+    → steps (m + 1) cm s ≡ s2
+steps_then_one {m} {cm} {s} p q = steps_add m 1 cm s ∙ steps_one cm _ ∙ ap (step_fetch cm) p ∙ q
+
+-- ---- Memory & state preservation invariants
+
+pub record MemPreservedBelow (fp slots_kept frame_slots : ℕ) (m1 m2 : Memory) : Type 0 where
+  pub slots_eq : (k : ℕ) → k < slots_kept → read64 m2 (fp + 8 * k) ≡ read64 m1 (fp + 8 * k)
+  pub ext_eq : (a : ℕ) → ((a < fp) ⊎ (fp + 8 * frame_slots ≤ a)) → read_byte m2 a ≡ read_byte m1 a
+
+pub mem_pres_refl : (fp n F : ℕ) (m : Memory) → MemPreservedBelow fp n F m m
+mem_pres_refl fp n F m = record { slots_eq = λ _ _. refl; ext_eq = λ _ _. refl }
+
+pub mem_pres_trans : {fp n F : ℕ} {m1 m2 m3 : Memory}
+    → MemPreservedBelow fp n F m1 m2
+    → MemPreservedBelow fp n F m2 m3
+    → MemPreservedBelow fp n F m1 m3
+mem_pres_trans p q = record {
+  slots_eq = λ k hk. q.slots_eq k hk ∙ p.slots_eq k hk;
+  ext_eq = λ a ha. q.ext_eq a ha ∙ p.ext_eq a ha;
+}
+
+pub mem_pres_weaken : {fp n1 n2 F : ℕ} {m1 m2 : Memory}
+    → n1 ≤ n2
+    → MemPreservedBelow fp n2 F m1 m2
+    → MemPreservedBelow fp n1 F m1 m2
+mem_pres_weaken h p = record { slots_eq = λ k hk. p.slots_eq k omega; ext_eq = p.ext_eq }
+
+pub mem_pres_write_slot : (fp n F slot v : ℕ) (m : Memory)
+    → n ≤ slot
+    → slot < F
+    → MemPreservedBelow fp n F m (write64 m (fp + 8 * slot) v)
+mem_pres_write_slot fp n F slot v m hlo hhi = record {
+  slots_eq = λ k hk. read64_write64_disjoint m (fp + 8 * slot) (fp + 8 * k) v (inr omega);
+  ext_eq = λ a ha. go a ha;
+}
+  where
+    go : (a : ℕ)
+        → ((a < fp) ⊎ (fp + 8 * F ≤ a))
+        → read_byte (write64 m (fp + 8 * slot) v) a ≡ read_byte m a
+    go a (inl lt_fp) = read_byte_write64_outside m (fp + 8 * slot) v a (inl omega)
+    go a (inr ge_hi) = read_byte_write64_outside m (fp + 8 * slot) v a (inr omega)
+
+-- Slot read-after-write at an arbitrary slot index `k` (either `k ≡ slot` or `k ≢ slot`).
+slot_write_read : (m : Memory) (fp slot k v : ℕ)
+    → read64 (write64 m (fp + 8 * slot) v) (fp + 8 * k)
+      ≡ cond (eqb k slot) (u64 v) (read64 m (fp + 8 * k))
+slot_write_read m fp slot k v = go (eqb k slot) refl
+  where
+    disj_of_ne : k ≢ slot → (fp + 8 * slot + 8 ≤ fp + 8 * k) ⊎ (fp + 8 * k + 8 ≤ fp + 8 * slot)
+    disj_of_ne hne = elim (dec_lt k slot) [ yes hlt ↦ inr omega | no hge ↦ inl omega ]
+
+    go : (b : Bool)
+        → eqb k slot ≡ b
+        → read64 (write64 m (fp + 8 * slot) v) (fp + 8 * k)
+          ≡ cond (eqb k slot) (u64 v) (read64 m (fp + 8 * k))
+    go true heq =
+        let keq : k ≡ slot = grind_qf in rw (heq, keq) (read64-write64_same m (fp + 8 * slot) v)
+    go false hne_b =
+        let kne : k ≢ slot = grind_qf in
+        rw hne_b (read64_write64_disjoint m (fp + 8 * slot) (fp + 8 * k) v (disj_of_ne kne))
+
+-- Relation tying source IR state to architectural AArch64 CPU state.
+pub record MatchesState (fp locals_cap frame_slots : ℕ) (src : SrcState) (cpu : CpuState)
+    : Type 0 where
+  pub fp_eq : read_zr cpu FP ≡ fp
+  pub locals_match : (k : ℕ) → k < locals_cap → read64 cpu.mem (fp + 8 * k) ≡ u64 (src.locals k)
+  pub ext_mem_match :
+      (a : ℕ) → ((a < fp) ⊎ (fp + 8 * frame_slots ≤ a)) → read_byte cpu.mem a ≡ read_byte src.mem a
+  pub status_eq : cpu.status ≡ src.status
+  pub trace_eq : cpu.trace ≡ src.trace
+  pub x0_on_exit : (c : ℕ) → src.status ≡ exited c → read_zr cpu X0 ≡ src.exit_val
+
+-- Updating only `pc` preserves `MatchesState`.
+matches_set_pc : {fp L F new_pc : ℕ} {src : SrcState} {cpu cpu' : CpuState}
+    → MatchesState fp L F src cpu
+    → cpu' ≡ record cpu { pc = new_pc }
+    → MatchesState fp L F src cpu'
+matches_set_pc mat eq = record {
+  fp_eq = rw eq mat.fp_eq;
+  locals_match = λ k hk. rw eq (mat.locals_match k hk);
+  ext_mem_match = λ a ha. rw eq (mat.ext_mem_match a ha);
+  status_eq = rw eq mat.status_eq;
+  trace_eq = rw eq mat.trace_eq;
+  x0_on_exit = λ c hex. rw eq (mat.x0_on_exit c hex);
+}
+
+-- ---- Single-instruction & constant-materialization helper lemmas
+
+step_encoded_at : (cm : CodeMem) (s : CpuState) (base : ℕ) (i : Instr)
+    → base % 4 ≡ 0
+    → s.status ≡ running
+    → s.pc ≡ base
+    → cm base ≡ some (encode i)
+    → WellFormed i
+    → step_fetch cm s ≡ exec_instr i s
+step_encoded_at cm s base i halign hrun hpc hfetch wf =
+    step_fetch_encoded cm s i hrun (rw hpc halign) (ap cm hpc ∙ hfetch) wf
+
+pub record ConstOutcome (rd n base : ℕ) (code : List ℕ) (cpu cpu' : CpuState) : Type 0 where
+  pub pc_end : cpu'.pc ≡ base + 4 * length code
+  pub dst_val : read_zr cpu' rd ≡ u64 n
+  pub other_regs : (r : Reg) → r ≢ rd → read_zr cpu' r ≡ read_zr cpu r
+  pub mem_eq : cpu'.mem ≡ cpu.mem
+  pub still_running : cpu'.status ≡ running
+  pub trace_eq : cpu'.trace ≡ cpu.trace
+
+movk_lane1_lt : (x : ℕ) → movk_insert (x % 2 ^ 16) (x / 2 ^ 16 % 2 ^ 16) 1 < 2 ^ 64
+movk_lane1_lt x = rw (movk_lane1 x) omega
+
+movk_lane2_lt : (x : ℕ)
+    → movk_insert (movk_insert (x % 2 ^ 16) (x / 2 ^ 16 % 2 ^ 16) 1) (x / 2 ^ 32 % 2 ^ 16) 2
+      < 2 ^ 64
+movk_lane2_lt x = rw (movk_lane1 x, movk_lane2 x) omega
+
+-- 1-instruction `< 2^16` constant path (also reused for `MovZ X8 sys_write 0` / `sys_exit_group`).
+compile_const_small : (rd n base : ℕ) (cm : CodeMem) (cpu : CpuState)
+    → rd < 31
+    → u64 n < 2 ^ 16
+    → base % 4 ≡ 0
+    → base + 4 < 2 ^ 64
+    → cm base ≡ some (encode (MovZ rd (u64 n) 0))
+    → cpu.pc ≡ base
+    → cpu.status ≡ running
+    → ConstOutcome rd n base [ encode (MovZ rd (u64 n) 0) ] cpu (steps 1 cm cpu)
+compile_const_small rd n base cm cpu hrd hlt halign hpc_ok f0 hpc hrun =
+    let i0 = MovZ rd (u64 n) 0 in
+    let s1 : steps 1 cm cpu ≡ exec_instr i0 cpu =
+      steps_one cm cpu ∙ step_encoded_at cm cpu base i0 halign hrun hpc f0 (omega, hlt, omega) in
+    let v_eq : u64 (u64 n % 2 ^ 16 * 2 ^ (16 * (0 % 4))) ≡ u64 n = omega in
+    record {
+      pc_end = rw (s1, hpc) omega;
+      dst_val = rw s1 (read_zr_write_zr_same (advance_pc cpu) rd _ hrd ∙ v_eq);
+      other_regs = λ r hne. rw s1 (read_zr_write_zr_other (advance_pc cpu) rd r _ λ e. hne (sym e));
+      mem_eq = rw s1 refl;
+      still_running = rw s1 hrun;
+      trace_eq = rw s1 refl;
+    }
+
+-- 4-instruction full 64-bit `MOVZ` + 3× `MOVK` constant path.
+compile_const_large : (rd n base : ℕ) (cm : CodeMem) (cpu : CpuState)
+    → rd < 31
+    → base % 4 ≡ 0
+    → base + 16 < 2 ^ 64
+    → let v = u64 n in
+      let c = [ encode (MovZ rd (v % 2 ^ 16) 0), encode (MovK rd (v / 2 ^ 16 % 2 ^ 16) 1),
+        encode (MovK rd (v / 2 ^ 32 % 2 ^ 16) 2), encode (MovK rd (v / 2 ^ 48 % 2 ^ 16) 3) ] in
+      CodeAt cm base c
+      → cpu.pc ≡ base
+      → cpu.status ≡ running
+      → ConstOutcome rd n base c cpu (steps 4 cm cpu)
+compile_const_large rd n base cm cpu hrd halign hpc_ok hcode hpc hrun =
+    let v = u64 n in
+    let i0 = MovZ rd (v % 2 ^ 16) 0 in
+    let i1 = MovK rd (v / 2 ^ 16 % 2 ^ 16) 1 in
+    let i2 = MovK rd (v / 2 ^ 32 % 2 ^ 16) 2 in
+    let i3 = MovK rd (v / 2 ^ 48 % 2 ^ 16) 3 in
+    let c0 = code_at_head cm base _ _ hcode in
+    let t1 = code_at_tail cm base _ _ hcode in
+    let c1 = code_at_head cm (base + 4) _ _ t1 in
+    let t2 = code_at_tail cm (base + 4) _ _ t1 in
+    let c2 = code_at_head cm (base + 4 + 4) _ _ t2 in
+    let t3 = code_at_tail cm (base + 4 + 4) _ _ t2 in
+    let c3 = code_at_head cm (base + 4 + 4 + 4) _ _ t3 in
+    let s1 = exec_instr i0 cpu in
+    let s2 = exec_instr i1 s1 in
+    let s3 = exec_instr i2 s2 in
+    let s4 = exec_instr i3 s3 in
+    let e1 : step_fetch cm cpu ≡ s1 =
+      step_encoded_at cm cpu base i0 halign hrun hpc c0 (omega, omega, omega) in
+    let s1_pc : s1.pc ≡ base + 4 = rw hpc omega in
+    let e2 : step_fetch cm s1 ≡ s2 =
+      step_encoded_at cm s1 (base + 4) i1 omega hrun s1_pc c1 (omega, omega, omega) in
+    let s2_pc : s2.pc ≡ base + 4 + 4 = rw s1_pc omega in
+    let e3 : step_fetch cm s2 ≡ s3 =
+      step_encoded_at cm s2 (base + 4 + 4) i2 omega hrun s2_pc c2 (omega, omega, omega) in
+    let s3_pc : s3.pc ≡ base + 4 + 4 + 4 = rw s2_pc omega in
+    let e4 : step_fetch cm s3 ≡ s4 =
+      step_encoded_at cm s3 (base + 4 + 4 + 4) i3 omega hrun s3_pc c3 (omega, omega, omega) in
+    let all4 : steps 4 cm cpu ≡ s4 =
+      steps_then_one (steps_then_one (steps_then_one (steps_one cm cpu ∙ e1) e2) e3) e4 in
+    let r1 : read_zr s1 rd ≡ v % 2 ^ 16 = read_zr_write_zr_same (advance_pc cpu) rd _ hrd ∙ omega in
+    let r2 : read_zr s2 rd ≡ movk_insert (v % 2 ^ 16) (v / 2 ^ 16 % 2 ^ 16) 1 =
+      read_zr_write_zr_same (advance_pc s1) rd _ hrd
+      ∙ ap (λ x. u64 (movk_insert x (v / 2 ^ 16 % 2 ^ 16) 1)) r1
+      ∙ u64_of_lt _ (movk_lane1_lt v) in
+    let r3 : read_zr s3 rd
+        ≡ movk_insert (movk_insert (v % 2 ^ 16) (v / 2 ^ 16 % 2 ^ 16) 1) (v / 2 ^ 32 % 2 ^ 16) 2 =
+      read_zr_write_zr_same (advance_pc s2) rd _ hrd
+      ∙ ap (λ x. u64 (movk_insert x (v / 2 ^ 32 % 2 ^ 16) 2)) r2
+      ∙ u64_of_lt _ (movk_lane2_lt v) in
+    let r4 : read_zr s4 rd ≡ u64 n =
+      read_zr_write_zr_same (advance_pc s3) rd _ hrd
+      ∙ ap (λ x. u64 (movk_insert x (v / 2 ^ 48 % 2 ^ 16) 3)) r3
+      ∙ ap u64 (reconstruct_u64 v)
+      ∙ u64_idem v
+      ∙ u64_idem n in
+    record {
+      pc_end = rw (all4, s3_pc) omega;
+      dst_val = rw all4 r4;
+      other_regs = λ r hne. rw all4 (
+          read_zr_write_zr_other (advance_pc s3) rd r _ (λ e. hne (sym e))
+          ∙ read_zr_write_zr_other (advance_pc s2) rd r _ (λ e. hne (sym e))
+          ∙ read_zr_write_zr_other (advance_pc s1) rd r _ (λ e. hne (sym e))
+          ∙ read_zr_write_zr_other (advance_pc cpu) rd r _ λ e. hne (sym e));
+      mem_eq = rw all4 refl;
+      still_running = rw all4 hrun;
+      trace_eq = rw all4 refl;
+    }
+
+pub compile_const_correct : (rd n base : ℕ) (cm : CodeMem) (cpu : CpuState)
+    → rd < 31
+    → base % 4 ≡ 0
+    → base + 4 * length (compile_const rd n) < 2 ^ 64
+    → CodeAt cm base (compile_const rd n)
+    → cpu.pc ≡ base
+    → cpu.status ≡ running
+    → (k : ℕ) × ConstOutcome rd n base (compile_const rd n) cpu (steps k cm cpu)
+compile_const_correct rd n base cm cpu hrd halign hpc_ok hcode hpc hrun =
+    go (ltb (u64 n) (2 ^ 16)) refl hpc_ok hcode
+  where
+    go : (b : Bool)
+        → ltb (u64 n) (2 ^ 16) ≡ b
+        → base + 4 * length (compile_const rd n) < 2 ^ 64
+        → CodeAt cm base (compile_const rd n)
+        → (k : ℕ) × ConstOutcome rd n base (compile_const rd n) cpu (steps k cm cpu)
+    go true hb h1 h2 =
+        let hlt : u64 n < 2 ^ 16 = grind_qf in
+        let f0 = code_at_singleton cm base _ (rw hb at h2) in
+        (1, rw hb (compile_const_small rd n base cm cpu hrd hlt halign (rw hb at h1) f0 hpc hrun))
+    go false hb h1 h2 = (4,
+        rw hb
+          (compile_const_large rd n base cm cpu hrd halign (rw hb at h1) (rw hb at h2) hpc hrun))
+
+-- ---- Binary ALU instruction helpers
+
+binop_instr_wf : (op : BinOp) → WellFormed (binop_instr op X0 X1 X0)
+binop_instr_wf op_add = (omega, omega, omega)
+binop_instr_wf op_sub = (omega, omega, omega)
+binop_instr_wf op_mul = (omega, omega, omega)
+binop_instr_wf op_udiv = (omega, omega, omega)
+binop_instr_wf op_and = (omega, omega, omega)
+binop_instr_wf op_or = (omega, omega, omega)
+binop_instr_wf op_xor = (omega, omega, omega)
+
+exec_binop_eq : (op : BinOp) (rd rn rm : Reg) (s : CpuState)
+    → exec_instr (binop_instr op rd rn rm) s
+      ≡ write_zr rd (eval_binop op (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_binop_eq op_add rd rn rm s = refl
+exec_binop_eq op_sub rd rn rm s = refl
+exec_binop_eq op_mul rd rn rm s = refl
+exec_binop_eq op_udiv rd rn rm s = refl
+exec_binop_eq op_and rd rn rm s = refl
+exec_binop_eq op_or rd rn rm s = refl
+exec_binop_eq op_xor rd rn rm s = refl
+
+-- ---- FP-relative slot addressing & single load/store step helpers
+
+fp_slot_addr : (cpu : CpuState) (fp F slot : ℕ)
+    → read_zr cpu FP ≡ fp
+    → slot < F
+    → F ≤ 4096
+    → fp + 8 * F < 2 ^ 64
+    → add64 (read_sp cpu FP) (slot % 2 ^ 12 * 8) ≡ fp + 8 * slot
+fp_slot_addr cpu fp F slot hfp hslot hF hmem =
+    let sp_eq : read_sp cpu FP ≡ fp = read_sp_reg cpu FP omega ∙ hfp in rw sp_eq omega
+
+step_str_slot : (cm : CodeMem) (cpu : CpuState) (base fp F slot : ℕ)
+    → base % 4 ≡ 0
+    → slot < F
+    → F ≤ 4096
+    → fp + 8 * F < 2 ^ 64
+    → base + 4 < 2 ^ 64
+    → cm base ≡ some (encode (StrOff X0 FP slot))
+    → cpu.pc ≡ base
+    → cpu.status ≡ running
+    → read_zr cpu FP ≡ fp
+    → let cpu' = step_fetch cm cpu in
+      (cpu'.pc ≡ base + 4)
+      × (read_zr cpu' FP ≡ fp)
+      × (cpu'.mem ≡ write64 cpu.mem (fp + 8 * slot) (read_zr cpu X0))
+      × (cpu'.status ≡ running)
+      × (cpu'.trace ≡ cpu.trace)
+step_str_slot cm cpu base fp F slot halign hslot hF hmem hpc_ok hfetch hpc hrun hfp =
+    let i = StrOff X0 FP slot in
+    let e = step_encoded_at cm cpu base i halign hrun hpc hfetch (omega, omega, omega) in
+    let addr_eq = fp_slot_addr cpu fp F slot hfp hslot hF hmem in
+    (rw (e, hpc) omega, rw e hfp, rw e (ap (λ a. write64 cpu.mem a (read_zr cpu X0)) addr_eq),
+      rw e hrun, rw e refl)
+
+step_ldr_slot : (cm : CodeMem) (cpu : CpuState) (rt base fp F slot : ℕ)
+    → rt < 31
+    → base % 4 ≡ 0
+    → slot < F
+    → F ≤ 4096
+    → fp + 8 * F < 2 ^ 64
+    → base + 4 < 2 ^ 64
+    → cm base ≡ some (encode (LdrOff rt FP slot))
+    → cpu.pc ≡ base
+    → cpu.status ≡ running
+    → read_zr cpu FP ≡ fp
+    → let cpu' = step_fetch cm cpu in
+      (cpu'.pc ≡ base + 4)
+      × (read_zr cpu' rt ≡ read64 cpu.mem (fp + 8 * slot))
+      × ((r : Reg) → r ≢ rt → read_zr cpu' r ≡ read_zr cpu r)
+      × (cpu'.mem ≡ cpu.mem)
+      × (cpu'.flags ≡ cpu.flags)
+      × (cpu'.status ≡ running)
+      × (cpu'.trace ≡ cpu.trace)
+step_ldr_slot cm cpu rt base fp F slot hrt halign hslot hF hmem hpc_ok hfetch hpc hrun hfp =
+    let i = LdrOff rt FP slot in
+    let e = step_encoded_at cm cpu base i halign hrun hpc hfetch (omega, omega, omega) in
+    let addr_eq = fp_slot_addr cpu fp F slot hfp hslot hF hmem in
+    (rw (e, hpc) omega,
+      rw e (
+        read_zr_write_zr_same (advance_pc cpu) rt _ hrt
+        ∙ u64_of_lt _ (read64_lt cpu.mem _)
+        ∙ ap (read64 cpu.mem) addr_eq),
+      λ r hr. rw e (read_zr_write_zr_other (advance_pc cpu) rt r _ λ p. hr (sym p)), rw e refl,
+      rw e refl, rw e hrun, rw e refl)
+
+-- ---- Expression compiler refinement theorem (`compile_expr_correct`)
+
+pub record ExprOutcome (fp locals_cap frame_slots depth base : ℕ) (code : List ℕ) (val : ℕ)
+    (cpu cpu' : CpuState) : Type 0 where
+  pub pc_end : cpu'.pc ≡ base + 4 * length code
+  pub res_x0 : read_zr cpu' X0 ≡ val
+  pub fp_kept : read_zr cpu' FP ≡ fp
+  pub mem_pres : MemPreservedBelow fp (locals_cap + depth) frame_slots cpu.mem cpu'.mem
+  pub still_running : cpu'.status ≡ running
+  pub trace_kept : cpu'.trace ≡ cpu.trace
+
+record SpillOutcome (fp kept frame_slots slot base : ℕ) (code : List ℕ) (val : ℕ)
+    (cpu cpu' : CpuState) : Type 0 where
+  pc_end : cpu'.pc ≡ base + 4 * length code + 4
+  spilled : read64 cpu'.mem (fp + 8 * slot) ≡ val
+  fp_kept : read_zr cpu' FP ≡ fp
+  mem_pres : MemPreservedBelow fp kept frame_slots cpu.mem cpu'.mem
+  still_running : cpu'.status ≡ running
+  trace_kept : cpu'.trace ≡ cpu.trace
+
+-- Execute `StrOff X0 FP slot` immediately after an `ExprOutcome`, packaging the updated
+-- stack-frame preservation and spilled value at `fp + 8 * slot`.
+spill_expr_outcome :
+    {fp L F d base val : ℕ} {code : List ℕ} {cm : CodeMem} {cpu : CpuState} (k slot : ℕ)
+    → ExprOutcome fp L F d base code val cpu (steps k cm cpu)
+    → base % 4 ≡ 0
+    → L + d ≤ slot
+    → slot < F
+    → F ≤ 4096
+    → fp + 8 * F < 2 ^ 64
+    → base + 4 * length code + 4 < 2 ^ 64
+    → cm (base + 4 * length code) ≡ some (encode (StrOff X0 FP slot))
+    → SpillOutcome fp (L + d) F slot base code val cpu (steps (k + 1) cm cpu)
+spill_expr_outcome {fp} {L} {F} {d} {base} {val} {code} {cm} {cpu} k slot oe halign hlo hhi hF hmem
+      hpc_ok f_str =
+    let s1 = steps k cm cpu in
+    let (p2, fp2, m2, r2, tr2) =
+      step_str_slot cm s1 (base + 4 * length code) fp F slot omega hhi hF hmem hpc_ok f_str
+        oe.pc_end oe.still_running oe.fp_kept in
+    let reach : steps (k + 1) cm cpu ≡ step_fetch cm s1 = steps_then_one refl refl in
+    record {
+      pc_end = rw reach p2;
+      spilled =
+          rw (reach, m2)
+            (read64-write64_same s1.mem (fp + 8 * slot) (read_zr s1 X0)
+              ∙ u64_of_lt _ (read_zr_lt s1 X0)
+              ∙ oe.res_x0);
+      fp_kept = rw reach fp2;
+      mem_pres = rw reach (
+          mem_pres_trans oe.mem_pres
+            (rw m2 (mem_pres_write_slot fp (L + d) F slot (read_zr s1 X0) s1.mem hlo hhi)));
+      still_running = rw reach r2;
+      trace_kept = rw reach (tr2 ∙ oe.trace_kept);
+    }
+
+pub compile_expr_correct :
+    (e : Expr) (locals_cap frame_slots depth fp base : ℕ) (env : ℕ → ℕ) (cm : CodeMem)
+    (cpu : CpuState)
+    → base % 4 ≡ 0
+    → locals_cap ≤ frame_slots
+    → frame_slots ≤ 4096
+    → fp + 8 * frame_slots < 2 ^ 64
+    → base + 4 * length (compile_expr locals_cap depth e) < 2 ^ 64
+    → ExprWF locals_cap frame_slots depth e
+    → CodeAt cm base (compile_expr locals_cap depth e)
+    → cpu.pc ≡ base
+    → cpu.status ≡ running
+    → read_zr cpu FP ≡ fp
+    → ((k : ℕ) → k < locals_cap → read64 cpu.mem (fp + 8 * k) ≡ u64 (env k))
+    → (k : ℕ) × ExprOutcome fp locals_cap frame_slots depth base
+        (compile_expr locals_cap depth e)
+        (eval_expr env e)
+        cpu
+        (steps k cm cpu)
+compile_expr_correct (e_const n) L F d fp base env cm cpu halign hLF hF hmem hpc_ok wf hcode hpc
+      hrun hfp hloc =
+    let (k, out) = compile_const_correct X0 n base cm cpu omega halign hpc_ok hcode hpc hrun in
+    (k,
+      record {
+        pc_end = out.pc_end;
+        res_x0 = out.dst_val;
+        fp_kept = out.other_regs FP (λ hne. omega) ∙ hfp;
+        mem_pres = rw out.mem_eq (mem_pres_refl fp (L + d) F cpu.mem);
+        still_running = out.still_running;
+        trace_kept = out.trace_eq;
+      })
+compile_expr_correct (e_local slot) L F d fp base env cm cpu halign hLF hF hmem hpc_ok wf hcode hpc
+      hrun hfp hloc =
+    let f0 = code_at_singleton cm base _ hcode in
+    let (p1, v1, oth1, m1, _, r1, tr1) =
+      step_ldr_slot cm cpu X0 base fp F slot omega halign omega hF hmem hpc_ok f0 hpc hrun hfp in
+    (1,
+      record {
+        pc_end = rw (steps_one cm cpu) p1;
+        res_x0 = rw (steps_one cm cpu) (v1 ∙ hloc slot wf);
+        fp_kept = rw (steps_one cm cpu) (oth1 FP (λ hne. omega) ∙ hfp);
+        mem_pres = rw (steps_one cm cpu) (rw m1 (mem_pres_refl fp (L + d) F cpu.mem));
+        still_running = rw (steps_one cm cpu) r1;
+        trace_kept = rw (steps_one cm cpu) tr1;
+      })
+compile_expr_correct (e_binop op l r) L F d fp base env cm cpu halign hLF hF hmem hpc_ok
+      (hd, wfl, wfr) hcode hpc hrun hfp hloc =
+    let cl = compile_expr L d l in
+    let cr = compile_expr L (suc d) r in
+    let slot = L + d in
+    let c_str = [ encode (StrOff X0 FP slot) ] in
+    let c_tail = [ encode (LdrOff X1 FP slot), encode (binop_instr op X0 X1 X0) ] in
+    let hcode_l = code_at_append_left cm base cl _ hcode in
+    let hcode_after_l = code_at_append_right cm base cl _ hcode in
+    let b1 = base + 4 * length cl in
+    let hcode_str = code_at_append_left cm b1 c_str _ hcode_after_l in
+    let hcode_after_str = code_at_append_right cm b1 c_str _ hcode_after_l in
+    let b2 = b1 + 4 in
+    let hcode_r = code_at_append_left cm b2 cr _ hcode_after_str in
+    let hcode_tail = code_at_append_right cm b2 cr _ hcode_after_str in
+    let b3 = b2 + 4 * length cr in
+    let f_str = code_at_singleton cm b1 _ hcode_str in
+    let f_ldr = code_at_head cm b3 _ _ hcode_tail in
+    let f_op = code_at_singleton cm (b3 + 4) _ (code_at_tail cm b3 _ _ hcode_tail) in
+    let len_all : length (compile_expr L d (e_binop op l r)) ≡ length cl + 1 + length cr + 2 =
+      omega (length-append cl _, length-append c_str _, length-append cr c_tail) in
+    let (kl, ol) =
+      compile_expr_correct l L F d fp base env cm cpu halign hLF hF hmem omega wfl hcode_l hpc hrun
+        hfp hloc in
+    let sp1 = spill_expr_outcome kl slot ol halign omega hd hF hmem omega f_str in
+    let s2 = steps (kl + 1) cm cpu in
+    let s2_loc : (k : ℕ) → k < L → read64 s2.mem (fp + 8 * k) ≡ u64 (env k) =
+      λ k hk. sp1.mem_pres.slots_eq k omega ∙ hloc k hk in
+    let (kr, or) =
+      compile_expr_correct r L F (suc d) fp b2 env cm s2 omega hLF hF hmem omega wfr hcode_r
+        sp1.pc_end sp1.still_running sp1.fp_kept s2_loc in
+    let s3 = steps kr cm s2 in
+    let s3_spill : read64 s3.mem (fp + 8 * slot) ≡ eval_expr env l =
+      or.mem_pres.slots_eq slot omega ∙ sp1.spilled in
+    let (s4_pc, s4_x1, s4_oth, s4_mem, _, s4_run, s4_tr) =
+      step_ldr_slot cm s3 X1 b3 fp F slot omega omega hd hF hmem omega f_ldr or.pc_end
+        or.still_running or.fp_kept in
+    let s4 = step_fetch cm s3 in
+    let s4_x0 : read_zr s4 X0 ≡ eval_expr env r = s4_oth X0 (λ hne. omega) ∙ or.res_x0 in
+    let s4_fp : read_zr s4 FP ≡ fp = s4_oth FP (λ hne. omega) ∙ or.fp_kept in
+    let s5 = step_fetch cm s4 in
+    let e5 : s5 ≡ write_zr X0 (eval_binop op (read_zr s4 X1) (read_zr s4 X0)) (advance_pc s4) =
+      step_encoded_at cm s4 (b3 + 4) (binop_instr op X0 X1 X0) omega s4_run s4_pc f_op
+        (binop_instr_wf op)
+      ∙ exec_binop_eq op X0 X1 X0 s4 in
+    let reach : steps (kl + 1 + kr + 1 + 1) cm cpu ≡ s5 =
+      steps_then_one (steps_then_one (steps_then refl refl) refl) refl in
+    (kl + 1 + kr + 1 + 1,
+      record {
+        pc_end = rw (reach, e5, s4_pc) omega;
+        res_x0 =
+            rw (reach, e5)
+              (read_zr_write_zr_same (advance_pc s4) X0 _ omega
+                ∙ u64_of_lt _ (eval_binop_lt op (read_zr s4 X1) (read_zr s4 X0))
+                ∙ ap (λ a. eval_binop op a (read_zr s4 X0)) (s4_x1 ∙ s3_spill)
+                ∙ ap (eval_binop op (eval_expr env l)) s4_x0);
+        fp_kept = rw (reach, e5) s4_fp;
+        mem_pres =
+            rw (reach, e5, s4_mem)
+              (mem_pres_trans sp1.mem_pres (mem_pres_weaken omega or.mem_pres));
+        still_running = rw (reach, e5) s4_run;
+        trace_kept = rw (reach, e5) (s4_tr ∙ or.trace_kept ∙ sp1.trace_kept);
+      })
+compile_expr_correct (e_if_eq a b t f) L F d fp base env cm cpu halign hLF hF hmem hpc_ok
+      (hd, wfa, wfb, wft, wff) hcode hpc hrun hfp hloc =
+    let ca = compile_expr L d a in
+    let cb = compile_expr L (suc d) b in
+    let ct = compile_expr L (suc (suc d)) t in
+    let cf = compile_expr L (suc (suc (suc d))) f in
+    let s0_slot = L + d in
+    let s1_slot = L + suc d in
+    let s2_slot = L + suc (suc d) in
+    let c_sa = [ encode (StrOff X0 FP s0_slot) ] in
+    let c_sb = [ encode (StrOff X0 FP s1_slot) ] in
+    let c_st = [ encode (StrOff X0 FP s2_slot) ] in
+    let c_tail = [ encode (LdrOff X2 FP s0_slot), encode (LdrOff X3 FP s1_slot),
+      encode (CmpReg X2 X3), encode (LdrOff X1 FP s2_slot), encode (CSel X0 X1 X0 Eq) ] in
+    let hcode_a = code_at_append_left cm base ca _ hcode in
+    let rest1 = code_at_append_right cm base ca _ hcode in
+    let b1 = base + 4 * length ca in
+    let hcode_sa = code_at_append_left cm b1 c_sa _ rest1 in
+    let rest2 = code_at_append_right cm b1 c_sa _ rest1 in
+    let b2 = b1 + 4 in
+    let hcode_b = code_at_append_left cm b2 cb _ rest2 in
+    let rest3 = code_at_append_right cm b2 cb _ rest2 in
+    let b3 = b2 + 4 * length cb in
+    let hcode_sb = code_at_append_left cm b3 c_sb _ rest3 in
+    let rest4 = code_at_append_right cm b3 c_sb _ rest3 in
+    let b4 = b3 + 4 in
+    let hcode_t = code_at_append_left cm b4 ct _ rest4 in
+    let rest5 = code_at_append_right cm b4 ct _ rest4 in
+    let b5 = b4 + 4 * length ct in
+    let hcode_st = code_at_append_left cm b5 c_st _ rest5 in
+    let rest6 = code_at_append_right cm b5 c_st _ rest5 in
+    let b6 = b5 + 4 in
+    let hcode_f = code_at_append_left cm b6 cf _ rest6 in
+    let hcode_tail = code_at_append_right cm b6 cf _ rest6 in
+    let b7 = b6 + 4 * length cf in
+    let len_all : length (compile_expr L d (e_if_eq a b t f))
+        ≡ length ca + 1 + length cb + 1 + length ct + 1 + length cf + 5 =
+      omega (length-append ca _, length-append c_sa _, length-append cb _, length-append c_sb _,
+        length-append ct _, length-append c_st _, length-append cf c_tail) in
+    let (ka, oa) =
+      compile_expr_correct a L F d fp base env cm cpu halign hLF hF hmem omega wfa hcode_a hpc hrun
+        hfp hloc in
+    let spa =
+      spill_expr_outcome ka s0_slot oa halign omega omega hF hmem omega
+        (code_at_singleton cm b1 _ hcode_sa) in
+    let st2 = steps (ka + 1) cm cpu in
+    let loc2 : (k : ℕ) → k < L → read64 st2.mem (fp + 8 * k) ≡ u64 (env k) =
+      λ k hk. spa.mem_pres.slots_eq k omega ∙ hloc k hk in
+    let (kb, ob) =
+      compile_expr_correct b L F (suc d) fp b2 env cm st2 omega hLF hF hmem omega wfb hcode_b
+        spa.pc_end spa.still_running spa.fp_kept loc2 in
+    let spb =
+      spill_expr_outcome kb s1_slot ob omega omega omega hF hmem omega
+        (code_at_singleton cm b3 _ hcode_sb) in
+    let st4 = steps (kb + 1) cm st2 in
+    let pres4 : MemPreservedBelow fp s0_slot F cpu.mem st4.mem =
+      mem_pres_trans spa.mem_pres (mem_pres_weaken omega spb.mem_pres) in
+    let loc4 : (k : ℕ) → k < L → read64 st4.mem (fp + 8 * k) ≡ u64 (env k) =
+      λ k hk. pres4.slots_eq k omega ∙ hloc k hk in
+    let val_a4 : read64 st4.mem (fp + 8 * s0_slot) ≡ eval_expr env a =
+      spb.mem_pres.slots_eq s0_slot omega ∙ spa.spilled in
+    let (kt, ot) =
+      compile_expr_correct t L F (suc (suc d)) fp b4 env cm st4 omega hLF hF hmem omega wft hcode_t
+        spb.pc_end spb.still_running spb.fp_kept loc4 in
+    let spt =
+      spill_expr_outcome kt s2_slot ot omega omega omega hF hmem omega
+        (code_at_singleton cm b5 _ hcode_st) in
+    let st6 = steps (kt + 1) cm st4 in
+    let pres6 : MemPreservedBelow fp s0_slot F cpu.mem st6.mem =
+      mem_pres_trans pres4 (mem_pres_weaken omega spt.mem_pres) in
+    let loc6 : (k : ℕ) → k < L → read64 st6.mem (fp + 8 * k) ≡ u64 (env k) =
+      λ k hk. pres6.slots_eq k omega ∙ hloc k hk in
+    let val_a6 : read64 st6.mem (fp + 8 * s0_slot) ≡ eval_expr env a =
+      spt.mem_pres.slots_eq s0_slot omega ∙ val_a4 in
+    let val_b6 : read64 st6.mem (fp + 8 * s1_slot) ≡ eval_expr env b =
+      spt.mem_pres.slots_eq s1_slot omega ∙ spb.spilled in
+    let (kf, of_) =
+      compile_expr_correct f L F (suc (suc (suc d))) fp b6 env cm st6 omega hLF hF hmem omega wff
+        hcode_f spt.pc_end spt.still_running spt.fp_kept loc6 in
+    let st7 = steps kf cm st6 in
+    let pres7 : MemPreservedBelow fp s0_slot F cpu.mem st7.mem =
+      mem_pres_trans pres6 (mem_pres_weaken omega of_.mem_pres) in
+    let val_a7 : read64 st7.mem (fp + 8 * s0_slot) ≡ eval_expr env a =
+      of_.mem_pres.slots_eq s0_slot omega ∙ val_a6 in
+    let val_b7 : read64 st7.mem (fp + 8 * s1_slot) ≡ eval_expr env b =
+      of_.mem_pres.slots_eq s1_slot omega ∙ val_b6 in
+    let val_t7 : read64 st7.mem (fp + 8 * s2_slot) ≡ eval_expr env t =
+      of_.mem_pres.slots_eq s2_slot omega ∙ spt.spilled in
+    let f_l2 = code_at_head cm b7 _ _ hcode_tail in
+    let t_t1 = code_at_tail cm b7 _ _ hcode_tail in
+    let f_l3 = code_at_head cm (b7 + 4) _ _ t_t1 in
+    let t_t2 = code_at_tail cm (b7 + 4) _ _ t_t1 in
+    let f_cmp = code_at_head cm (b7 + 4 + 4) _ _ t_t2 in
+    let t_t3 = code_at_tail cm (b7 + 4 + 4) _ _ t_t2 in
+    let f_l1 = code_at_head cm (b7 + 4 + 4 + 4) _ _ t_t3 in
+    let t_t4 = code_at_tail cm (b7 + 4 + 4 + 4) _ _ t_t3 in
+    let f_csel = code_at_singleton cm (b7 + 4 + 4 + 4 + 4) _ t_t4 in
+    let (p8, x2_8, oth8, m8, _, r8, tr8) =
+      step_ldr_slot cm st7 X2 b7 fp F s0_slot omega omega omega hF hmem omega f_l2 of_.pc_end
+        of_.still_running of_.fp_kept in
+    let st8 = step_fetch cm st7 in
+    let fp8 : read_zr st8 FP ≡ fp = oth8 FP (λ hne. omega) ∙ of_.fp_kept in
+    let x0_8 : read_zr st8 X0 ≡ eval_expr env f = oth8 X0 (λ hne. omega) ∙ of_.res_x0 in
+    let (p9, x3_9, oth9, m9, _, r9, tr9) =
+      step_ldr_slot cm st8 X3 (b7 + 4) fp F s1_slot omega omega omega hF hmem omega f_l3 p8 r8
+        fp8 in
+    let st9 = step_fetch cm st8 in
+    let fp9 : read_zr st9 FP ≡ fp = oth9 FP (λ hne. omega) ∙ fp8 in
+    let x0_9 : read_zr st9 X0 ≡ eval_expr env f = oth9 X0 (λ hne. omega) ∙ x0_8 in
+    let x2_9 : read_zr st9 X2 ≡ eval_expr env a = oth9 X2 (λ hne. omega) ∙ x2_8 ∙ val_a7 in
+    let x3_9' : read_zr st9 X3 ≡ eval_expr env b = x3_9 ∙ rw m8 val_b7 in
+    let st10 = step_fetch cm st9 in
+    let e10 : st10 ≡ exec_instr (CmpReg X2 X3) st9 =
+      step_encoded_at cm st9 (b7 + 4 + 4) (CmpReg X2 X3) omega r9 p9 f_cmp (omega, omega, omega) in
+    let p10 : st10.pc ≡ b7 + 4 + 4 + 4 = rw (e10, p9) omega in
+    let r10 : st10.status ≡ running = rw e10 r9 in
+    let fp10 : read_zr st10 FP ≡ fp = rw e10 fp9 in
+    let x0_10 : read_zr st10 X0 ≡ eval_expr env f = rw e10 x0_9 in
+    let m10 : st10.mem ≡ st9.mem = rw e10 refl in
+    let fl10 : st10.flags ≡ subs_flags (eval_expr env a) (eval_expr env b) =
+      rw e10
+        (ap (λ x. subs_flags x (read_zr st9 X3)) x2_9 ∙ ap (subs_flags (eval_expr env a)) x3_9') in
+    let (p11, x1_11, oth11, m11, fl11, r11, tr11) =
+      step_ldr_slot cm st10 X1 (b7 + 4 + 4 + 4) fp F s2_slot omega omega omega hF hmem omega f_l1
+        p10 r10 fp10 in
+    let st11 = step_fetch cm st10 in
+    let fp11 : read_zr st11 FP ≡ fp = oth11 FP (λ hne. omega) ∙ fp10 in
+    let x0_11 : read_zr st11 X0 ≡ eval_expr env f = oth11 X0 (λ hne. omega) ∙ x0_10 in
+    let x1_11' : read_zr st11 X1 ≡ eval_expr env t = x1_11 ∙ rw (m10, m9, m8) val_t7 in
+    let st12 = step_fetch cm st11 in
+    let e12 : st12 ≡ exec_instr (CSel X0 X1 X0 Eq) st11 =
+      step_encoded_at cm st11 (b7 + 4 + 4 + 4 + 4) (CSel X0 X1 X0 Eq) omega r11 p11 f_csel
+        (omega, omega, omega) in
+    let cond_eq : eval_cond Eq st11.flags ≡ eqb (eval_expr env a) (eval_expr env b) =
+      ap (eval_cond Eq) (fl11 ∙ fl10)
+      ∙ eval_cond_eq_subs (eval_expr env a) (eval_expr env b)
+      ∙ ap (λ x. eqb x (u64 (eval_expr env b))) (u64_of_lt _ (eval_expr_lt env a))
+      ∙ ap (eqb (eval_expr env a)) (u64_of_lt _ (eval_expr_lt env b)) in
+    let res12 : read_zr st12 X0 ≡ eval_expr env (e_if_eq a b t f) = rw e12 (
+      read_zr_write_zr_same (advance_pc st11) X0 _ omega
+      ∙ rw (cond_eq, x1_11', x0_11) (u64_of_lt _ (eval_expr_lt env (e_if_eq a b t f)))) in
+    let r_st7 : steps (ka + 1 + (kb + 1) + (kt + 1) + kf) cm cpu ≡ st7 =
+      steps_then (steps_then (steps_then refl refl) refl) refl in
+    let reach : steps (ka + 1 + (kb + 1) + (kt + 1) + kf + 1 + 1 + 1 + 1 + 1) cm cpu ≡ st12 =
+      steps_then_one
+        (steps_then_one (steps_then_one (steps_then_one (steps_then_one r_st7 refl) refl) refl)
+          refl)
+        refl in
+    (ka + 1 + (kb + 1) + (kt + 1) + kf + 1 + 1 + 1 + 1 + 1,
+      record {
+        pc_end = rw (reach, e12, p11) omega;
+        res_x0 = rw reach res12;
+        fp_kept = rw (reach, e12) fp11;
+        mem_pres = rw (reach, e12, m11, m10, m9, m8) pres7;
+        still_running = rw (reach, e12) r11;
+        trace_kept =
+            rw (reach, e12)
+              (tr11
+                ∙ rw e10 (
+                    tr9 ∙ tr8 ∙ of_.trace_kept ∙ spt.trace_kept ∙ spb.trace_kept ∙ spa.trace_kept));
+      })
+
+-- ---- Statement compiler refinement helpers & theorem (`compile_stmt_correct`)
+
+pub record StmtOutcome (fp locals_cap frame_slots base : ℕ) (code : List ℕ) (src' : SrcState)
+    (cpu' : CpuState) : Type 0 where
+  pub matches : MatchesState fp locals_cap frame_slots src' cpu'
+  pub pc_if_running : src'.status ≡ running → cpu'.pc ≡ base + 4 * length code
+
+stmt_already_stopped : (s : Stmt) (fp L F base : ℕ) (src : SrcState) (cm : CodeMem) (cpu : CpuState)
+    → MatchesState fp L F src cpu
+    → src.status ≢ running
+    → (k : ℕ) × StmtOutcome fp L F base (compile_stmt L s) (eval_stmt s src) (steps k cm cpu)
+stmt_already_stopped s fp L F base src cm cpu mat hstop =
+    let eq_src : eval_stmt s src ≡ src = eval_stmt_stopped s src hstop in
+    (0,
+      rw (steps_zero cm cpu, eq_src)
+        (record { matches = mat; pc_if_running = λ hrun. absurd (hstop hrun) }))
+
+-- Dispatch a statement proof on whether `src.status` is `running` or already stopped.
+stmt_if_running : (s : Stmt) (fp L F base : ℕ) (src : SrcState) (cm : CodeMem) (cpu : CpuState)
+    → MatchesState fp L F src cpu
+    → (src.status ≡ running
+        → (k : ℕ) × StmtOutcome fp L F base (compile_stmt L s) (eval_stmt s src) (steps k cm cpu))
+    → (k : ℕ) × StmtOutcome fp L F base (compile_stmt L s) (eval_stmt s src) (steps k cm cpu)
+stmt_if_running s fp L F base src cm cpu mat when_run = go src.status refl
+  where
+    go : (r : RunStatus)
+        → src.status ≡ r
+        → (k : ℕ) × StmtOutcome fp L F base (compile_stmt L s) (eval_stmt s src) (steps k cm cpu)
+    go running hrun = when_run hrun
+    go (exited _) hex = stmt_already_stopped s fp L F base src cm cpu mat λ hr. cc
+    go faulted hflt = stmt_already_stopped s fp L F base src cm cpu mat λ hr. cc
+
+cond_u64_eq :
+    (b : Bool) (x1 x2 y1 y2 : ℕ) → x1 ≡ u64 y1 → x2 ≡ u64 y2 → cond b x1 x2 ≡ u64 (cond b y1 y2)
+cond_u64_eq true x1 x2 y1 y2 p1 _ = p1
+cond_u64_eq false x1 x2 y1 y2 _ p2 = p2
+
+stmt_write_run :
+    (fd_e buf_e len_e : Expr) (fp L F base : ℕ) (src : SrcState) (cm : CodeMem) (cpu : CpuState)
+    → base % 4 ≡ 0
+    → L ≤ F
+    → F ≤ 4096
+    → fp + 8 * F < 2 ^ 64
+    → base + 4 * length (compile_stmt L (s_write fd_e buf_e len_e)) < 2 ^ 64
+    → L + 1 < F
+    → ExprWF L F 0 fd_e
+    → ExprWF L F 1 buf_e
+    → ExprWF L F 2 len_e
+    → eval_expr src.locals buf_e + eval_expr src.locals len_e ≤ 2 ^ 64
+    → ((eval_expr src.locals len_e ≡ 0)
+        ⊎ (eval_expr src.locals buf_e + eval_expr src.locals len_e ≤ fp)
+        ⊎ (fp + 8 * F ≤ eval_expr src.locals buf_e))
+    → CodeAt cm base (compile_stmt L (s_write fd_e buf_e len_e))
+    → MatchesState fp L F src cpu
+    → src.status ≡ running
+    → cpu.pc ≡ base
+    → (k : ℕ) × StmtOutcome fp L F base
+        (compile_stmt L (s_write fd_e buf_e len_e))
+        (eval_stmt (s_write fd_e buf_e len_e) src)
+        (steps k cm cpu)
+stmt_write_run fd_e buf_e len_e fp L F base src cm cpu halign hLF hF hmem hpc_ok hsp wffd wfbuf
+      wflen hbound hdisj hcode mat hrun hpc =
+    let cfd = compile_expr L 0 fd_e in
+    let cbuf = compile_expr L 1 buf_e in
+    let clen = compile_expr L 2 len_e in
+    let c_s0 = [ encode (StrOff X0 FP L) ] in
+    let c_s1 = [ encode (StrOff X0 FP (L + 1)) ] in
+    let c_tail = [ encode (MovReg X2 X0), encode (LdrOff X1 FP (L + 1)), encode (LdrOff X0 FP L),
+      encode (MovZ X8 sys_write 0), encode (Svc 0) ] in
+    let hcode_fd = code_at_append_left cm base cfd _ hcode in
+    let r1 = code_at_append_right cm base cfd _ hcode in
+    let b1 = base + 4 * length cfd in
+    let hcode_s0 = code_at_append_left cm b1 c_s0 _ r1 in
+    let r2 = code_at_append_right cm b1 c_s0 _ r1 in
+    let b2 = b1 + 4 in
+    let hcode_buf = code_at_append_left cm b2 cbuf _ r2 in
+    let r3 = code_at_append_right cm b2 cbuf _ r2 in
+    let b3 = b2 + 4 * length cbuf in
+    let hcode_s1 = code_at_append_left cm b3 c_s1 _ r3 in
+    let r4 = code_at_append_right cm b3 c_s1 _ r3 in
+    let b4 = b3 + 4 in
+    let hcode_len = code_at_append_left cm b4 clen _ r4 in
+    let hcode_tail = code_at_append_right cm b4 clen _ r4 in
+    let b5 = b4 + 4 * length clen in
+    let len_all : length (compile_stmt L (s_write fd_e buf_e len_e))
+        ≡ length cfd + 1 + length cbuf + 1 + length clen + 5 =
+      omega (length-append cfd _, length-append c_s0 _, length-append cbuf _, length-append c_s1 _,
+        length-append clen c_tail) in
+    let cpu_run : cpu.status ≡ running = mat.status_eq ∙ hrun in
+    let (k1, o1) =
+      compile_expr_correct fd_e L F 0 fp base src.locals cm cpu halign hLF hF hmem omega wffd
+        hcode_fd hpc cpu_run mat.fp_eq mat.locals_match in
+    let sp1 =
+      spill_expr_outcome k1 L o1 halign omega omega hF hmem omega
+        (code_at_singleton cm b1 _ hcode_s0) in
+    let st2 = steps (k1 + 1) cm cpu in
+    let loc2 : (k : ℕ) → k < L → read64 st2.mem (fp + 8 * k) ≡ u64 (src.locals k) =
+      λ k hk. sp1.mem_pres.slots_eq k omega ∙ mat.locals_match k hk in
+    let (k2, o2) =
+      compile_expr_correct buf_e L F 1 fp b2 src.locals cm st2 omega hLF hF hmem omega wfbuf
+        hcode_buf sp1.pc_end sp1.still_running sp1.fp_kept loc2 in
+    let sp2 =
+      spill_expr_outcome k2 (L + 1) o2 omega omega hsp hF hmem omega
+        (code_at_singleton cm b3 _ hcode_s1) in
+    let st4 = steps (k2 + 1) cm st2 in
+    let pres4 : MemPreservedBelow fp L F cpu.mem st4.mem =
+      mem_pres_trans (mem_pres_weaken omega sp1.mem_pres) (mem_pres_weaken omega sp2.mem_pres) in
+    let loc4 : (k : ℕ) → k < L → read64 st4.mem (fp + 8 * k) ≡ u64 (src.locals k) =
+      λ k hk. pres4.slots_eq k hk ∙ mat.locals_match k hk in
+    let v_fd4 : read64 st4.mem (fp + 8 * L) ≡ eval_expr src.locals fd_e =
+      sp2.mem_pres.slots_eq L omega ∙ sp1.spilled in
+    let (k3, o3) =
+      compile_expr_correct len_e L F 2 fp b4 src.locals cm st4 omega hLF hF hmem omega wflen
+        hcode_len sp2.pc_end sp2.still_running sp2.fp_kept loc4 in
+    let st5 = steps k3 cm st4 in
+    let pres5 : MemPreservedBelow fp L F cpu.mem st5.mem =
+      mem_pres_trans pres4 (mem_pres_weaken omega o3.mem_pres) in
+    let v_fd5 : read64 st5.mem (fp + 8 * L) ≡ eval_expr src.locals fd_e =
+      o3.mem_pres.slots_eq L omega ∙ v_fd4 in
+    let v_buf5 : read64 st5.mem (fp + 8 * (L + 1)) ≡ eval_expr src.locals buf_e =
+      o3.mem_pres.slots_eq (L + 1) omega ∙ sp2.spilled in
+    let f_mov = code_at_head cm b5 _ _ hcode_tail in
+    let t1 = code_at_tail cm b5 _ _ hcode_tail in
+    let f_l1 = code_at_head cm (b5 + 4) _ _ t1 in
+    let t2 = code_at_tail cm (b5 + 4) _ _ t1 in
+    let f_l0 = code_at_head cm (b5 + 4 + 4) _ _ t2 in
+    let t3 = code_at_tail cm (b5 + 4 + 4) _ _ t2 in
+    let f_x8 = code_at_head cm (b5 + 4 + 4 + 4) _ _ t3 in
+    let t4 = code_at_tail cm (b5 + 4 + 4 + 4) _ _ t3 in
+    let f_svc = code_at_singleton cm (b5 + 4 + 4 + 4 + 4) _ t4 in
+    let st6 = step_fetch cm st5 in
+    let e6 : st6 ≡ exec_instr (MovReg X2 X0) st5 =
+      step_encoded_at cm st5 b5 (MovReg X2 X0) omega o3.still_running o3.pc_end f_mov
+        (omega, omega, omega) in
+    let v_mov = orr64 (read_zr st5 XZR) (read_zr st5 X0) in
+    let p6 : st6.pc ≡ b5 + 4 = rw (e6, o3.pc_end) omega in
+    let r6 : st6.status ≡ running = rw e6 o3.still_running in
+    let fp6 : read_zr st6 FP ≡ fp =
+      rw e6 (read_zr_write_zr_other (advance_pc st5) X2 FP v_mov (λ hne. omega) ∙ o3.fp_kept) in
+    let x2_6 : read_zr st6 X2 ≡ eval_expr src.locals len_e = rw e6 (
+      read_zr_write_zr_same (advance_pc st5) X2 v_mov omega
+      ∙ ap u64 (orr64_zero_left (read_zr st5 X0))
+      ∙ u64_idem (read_zr st5 X0)
+      ∙ u64_of_lt _ (read_zr_lt st5 X0)
+      ∙ o3.res_x0) in
+    let m6 : st6.mem ≡ st5.mem = rw e6 refl in
+    let (p7, x1_7, oth7, m7, _, r7, tr7) =
+      step_ldr_slot cm st6 X1 (b5 + 4) fp F (L + 1) omega omega hsp hF hmem omega f_l1 p6 r6 fp6 in
+    let st7 = step_fetch cm st6 in
+    let fp7 : read_zr st7 FP ≡ fp = oth7 FP (λ hne. omega) ∙ fp6 in
+    let x2_7 : read_zr st7 X2 ≡ eval_expr src.locals len_e = oth7 X2 (λ hne. omega) ∙ x2_6 in
+    let x1_7' : read_zr st7 X1 ≡ eval_expr src.locals buf_e = x1_7 ∙ rw m6 v_buf5 in
+    let (p8, x0_8, oth8, m8, _, r8, tr8) =
+      step_ldr_slot cm st7 X0 (b5 + 4 + 4) fp F L omega omega omega hF hmem omega f_l0 p7 r7 fp7 in
+    let st8 = step_fetch cm st7 in
+    let fp8 : read_zr st8 FP ≡ fp = oth8 FP (λ hne. omega) ∙ fp7 in
+    let x2_8 : read_zr st8 X2 ≡ eval_expr src.locals len_e = oth8 X2 (λ hne. omega) ∙ x2_7 in
+    let x1_8 : read_zr st8 X1 ≡ eval_expr src.locals buf_e = oth8 X1 (λ hne. omega) ∙ x1_7' in
+    let x0_8' : read_zr st8 X0 ≡ eval_expr src.locals fd_e = x0_8 ∙ rw (m7, m6) v_fd5 in
+    let ox8 =
+      compile_const_small X8 sys_write (b5 + 4 + 4 + 4) cm st8 omega omega omega omega f_x8 p8 r8 in
+    let st9 = steps 1 cm st8 in
+    let fp9 : read_zr st9 FP ≡ fp = ox8.other_regs FP (λ hne. omega) ∙ fp8 in
+    let x0_9 : read_zr st9 X0 ≡ eval_expr src.locals fd_e =
+      ox8.other_regs X0 (λ hne. omega) ∙ x0_8' in
+    let x1_9 : read_zr st9 X1 ≡ eval_expr src.locals buf_e =
+      ox8.other_regs X1 (λ hne. omega) ∙ x1_8 in
+    let x2_9 : read_zr st9 X2 ≡ eval_expr src.locals len_e =
+      ox8.other_regs X2 (λ hne. omega) ∙ x2_8 in
+    let m9 : st9.mem ≡ st5.mem = ox8.mem_eq ∙ m8 ∙ m7 ∙ m6 in
+    let st10 = step_fetch cm st9 in
+    let e10 : st10 ≡ exec_instr (Svc 0) st9 =
+      step_encoded_at cm st9 (b5 + 4 + 4 + 4 + 4) (Svc 0) omega ox8.still_running ox8.pc_end f_svc
+        omega in
+    let bytes_eq : read_bytes st9.mem (eval_expr src.locals buf_e) (eval_expr src.locals len_e)
+        ≡ read_bytes src.mem (eval_expr src.locals buf_e) (eval_expr src.locals len_e) =
+      read_bytes_ext st9.mem src.mem (eval_expr src.locals buf_e) (eval_expr src.locals len_e)
+        λ a ha1 ha2.
+          let out_frame : (a < fp) ⊎ (fp + 8 * F ≤ a) = elim hdisj [
+            | inl hzero ↦ absurd omega
+            | inr (inl hlo) ↦ inl omega
+            | inr (inr hhi) ↦ inr omega
+          ] in
+          rw m9 (pres5.ext_eq a out_frame ∙ mat.ext_mem_match a out_frame) in
+    let svc_body =
+      append_event
+        (ev_write (eval_expr src.locals fd_e)
+          (read_bytes src.mem (eval_expr src.locals buf_e) (eval_expr src.locals len_e)))
+        (advance_pc st9) in
+    let v_len = eval_expr src.locals len_e in
+    let svc_red : exec_instr (Svc 0) st9 ≡ write_zr X0 v_len svc_body =
+      rw (ox8.dst_val, x0_9, x1_9, x2_9, bytes_eq) refl in
+    let st9_tr : st9.trace ≡ src.trace =
+      ox8.trace_eq
+      ∙ tr8
+      ∙ tr7
+      ∙ rw e6 (o3.trace_kept ∙ sp2.trace_kept ∙ sp1.trace_kept ∙ mat.trace_eq) in
+    let eval_eq : eval_stmt (s_write fd_e buf_e len_e) src ≡ record src {
+      trace =
+          src.trace
+          ++ [ ev_write (eval_expr src.locals fd_e)
+                (read_bytes src.mem (eval_expr src.locals buf_e) (eval_expr src.locals len_e)) ];
+    } =
+      rw hrun refl in
+    let r_st5 : steps (k1 + 1 + (k2 + 1) + k3) cm cpu ≡ st5 =
+      steps_then (steps_then refl refl) refl in
+    let reach : steps (k1 + 1 + (k2 + 1) + k3 + 1 + 1 + 1 + 1 + 1) cm cpu ≡ st10 =
+      steps_then_one
+        (steps_then (steps_then_one (steps_then_one (steps_then_one r_st5 refl) refl) refl) refl)
+        refl in
+    (k1 + 1 + (k2 + 1) + k3 + 1 + 1 + 1 + 1 + 1,
+      rw (reach, e10, svc_red, eval_eq)
+        (record {
+          matches = record {
+            fp_eq = read_zr_write_zr_other svc_body X0 FP v_len (λ hne. omega) ∙ fp9;
+            locals_match = λ k hk. rw m9 (pres5.slots_eq k hk ∙ mat.locals_match k hk);
+            ext_mem_match = λ a ha. rw m9 (pres5.ext_eq a ha ∙ mat.ext_mem_match a ha);
+            status_eq = ox8.still_running ∙ sym hrun;
+            trace_eq =
+                ap
+                  (λ tr.
+                    tr
+                    ++ [ ev_write (eval_expr src.locals fd_e) (
+                          read_bytes src.mem (eval_expr src.locals buf_e)
+                            (eval_expr src.locals len_e)) ])
+                  st9_tr;
+            x0_on_exit = λ _ hex. absurd cc;
+          };
+          pc_if_running = λ _. rw ox8.pc_end omega;
+        }))
+
+stmt_exit_run : (e : Expr) (fp L F base : ℕ) (src : SrcState) (cm : CodeMem) (cpu : CpuState)
+    → base % 4 ≡ 0
+    → L ≤ F
+    → F ≤ 4096
+    → fp + 8 * F < 2 ^ 64
+    → base + 4 * length (compile_stmt L (s_exit e)) < 2 ^ 64
+    → ExprWF L F 0 e
+    → CodeAt cm base (compile_stmt L (s_exit e))
+    → MatchesState fp L F src cpu
+    → src.status ≡ running
+    → cpu.pc ≡ base
+    → (k : ℕ) × StmtOutcome fp L F base
+        (compile_stmt L (s_exit e))
+        (eval_stmt (s_exit e) src)
+        (steps k cm cpu)
+stmt_exit_run e fp L F base src cm cpu halign hLF hF hmem hpc_ok wfe hcode mat hrun hpc =
+    let ce = compile_expr L 0 e in
+    let c_tail = [ encode (MovZ X8 sys_exit_group 0), encode (Svc 0) ] in
+    let hcode_e = code_at_append_left cm base ce c_tail hcode in
+    let hcode_tail = code_at_append_right cm base ce c_tail hcode in
+    let b1 = base + 4 * length ce in
+    let len_eq : length (ce ++ c_tail) ≡ length ce + 2 = length-append ce c_tail in
+    let cpu_run : cpu.status ≡ running = mat.status_eq ∙ hrun in
+    let (ke, oe) =
+      compile_expr_correct e L F 0 fp base src.locals cm cpu halign hLF hF hmem omega wfe hcode_e
+        hpc cpu_run mat.fp_eq mat.locals_match in
+    let s1 = steps ke cm cpu in
+    let f_x8 = code_at_head cm b1 _ _ hcode_tail in
+    let f_svc = code_at_singleton cm (b1 + 4) _ (code_at_tail cm b1 _ _ hcode_tail) in
+    let ox8 =
+      compile_const_small X8 sys_exit_group b1 cm s1 omega omega omega omega f_x8 oe.pc_end
+        oe.still_running in
+    let s2 = steps 1 cm s1 in
+    let x0_2 : read_zr s2 X0 ≡ eval_expr src.locals e =
+      ox8.other_regs X0 (λ hne. omega) ∙ oe.res_x0 in
+    let fp2 : read_zr s2 FP ≡ fp = ox8.other_regs FP (λ hne. omega) ∙ oe.fp_kept in
+    let s3 = step_fetch cm s2 in
+    let e3 : s3 ≡ exec_instr (Svc 0) s2 =
+      step_encoded_at cm s2 (b1 + 4) (Svc 0) omega ox8.still_running ox8.pc_end f_svc omega in
+    let code8 = eval_expr src.locals e % 256 in
+    let svc_red : exec_instr (Svc 0) s2
+        ≡ record (append_event (ev_exit code8) (advance_pc s2)) { status = exited code8 } =
+      rw (ox8.dst_val, x0_2) refl in
+    let eval_eq : eval_stmt (s_exit e) src ≡ record src {
+      status = exited code8;
+      exit_val = eval_expr src.locals e;
+      trace = src.trace ++ [ ev_exit code8 ];
+    } =
+      rw hrun refl in
+    let s2_tr : s2.trace ≡ src.trace = ox8.trace_eq ∙ oe.trace_kept ∙ mat.trace_eq in
+    let reach : steps (ke + 1 + 1) cm cpu ≡ s3 = steps_then_one (steps_then refl refl) refl in
+    (ke + 1 + 1,
+      rw (reach, e3, svc_red, eval_eq)
+        (record {
+          matches = record {
+            fp_eq = fp2;
+            locals_match =
+                λ k hk. rw ox8.mem_eq (oe.mem_pres.slots_eq k omega ∙ mat.locals_match k hk);
+            ext_mem_match =
+                λ a ha. rw ox8.mem_eq (oe.mem_pres.ext_eq a ha ∙ mat.ext_mem_match a ha);
+            status_eq = refl;
+            trace_eq = ap (λ tr. tr ++ [ ev_exit code8 ]) s2_tr;
+            x0_on_exit = λ _ _. x0_2;
+          };
+          pc_if_running = λ hcontr. absurd cc;
+        }))
+
+stmt_if_zero_run :
+    (c : Expr) (t f : Stmt) (fp L F base : ℕ) (src : SrcState) (cm : CodeMem) (cpu : CpuState)
+    → base % 4 ≡ 0
+    → L ≤ F
+    → F ≤ 4096
+    → fp + 8 * F < 2 ^ 64
+    → base + 4 * length (compile_stmt L (s_if_zero c t f)) < 2 ^ 64
+    → ExprWF L F 0 c
+    → length (compile_stmt L t) + 2 < 2 ^ 18
+    → length (compile_stmt L f) + 1 < 2 ^ 25
+    → CodeAt cm base (compile_stmt L (s_if_zero c t f))
+    → MatchesState fp L F src cpu
+    → src.status ≡ running
+    → cpu.pc ≡ base
+    → ((b_t : ℕ) (cpu_t : CpuState)
+        → b_t % 4 ≡ 0
+        → b_t + 4 * length (compile_stmt L t) < 2 ^ 64
+        → eqb (eval_expr src.locals c) 0 ≡ true
+        → CodeAt cm b_t (compile_stmt L t)
+        → MatchesState fp L F src cpu_t
+        → cpu_t.pc ≡ b_t
+        → (kt : ℕ) × StmtOutcome fp L F b_t
+            (compile_stmt L t)
+            (eval_stmt t src)
+            (steps kt cm cpu_t))
+    → ((b_f : ℕ) (cpu_f : CpuState)
+        → b_f % 4 ≡ 0
+        → b_f + 4 * length (compile_stmt L f) < 2 ^ 64
+        → eqb (eval_expr src.locals c) 0 ≡ false
+        → CodeAt cm b_f (compile_stmt L f)
+        → MatchesState fp L F src cpu_f
+        → cpu_f.pc ≡ b_f
+        → (kf : ℕ) × StmtOutcome fp L F b_f
+            (compile_stmt L f)
+            (eval_stmt f src)
+            (steps kf cm cpu_f))
+    → (k : ℕ) × StmtOutcome fp L F base
+        (compile_stmt L (s_if_zero c t f))
+        (eval_stmt (s_if_zero c t f) src)
+        (steps k cm cpu)
+stmt_if_zero_run c t f fp L F base src cm cpu halign hLF hF hmem hpc_ok wfc ht_off hf_off hcode mat
+      hrun hpc run_t run_f =
+    go_branch (eqb (eval_expr src.locals c) 0) refl
+  where
+    cc_code : List ℕ
+    cc_code = compile_expr L 0 c
+
+    ct : List ℕ
+    ct = compile_stmt L t
+
+    cf : List ℕ
+    cf = compile_stmt L f
+
+    c_hdr : List ℕ
+    c_hdr = [ encode (CmpReg X0 XZR), encode (BCond Ne (length ct + 2)) ]
+
+    c_jmp : List ℕ
+    c_jmp = [ encode (B (length cf + 1)) ]
+
+    b1 : ℕ
+    b1 = base + 4 * length cc_code
+
+    b2 : ℕ
+    b2 = b1 + 8
+
+    b3 : ℕ
+    b3 = b2 + 4 * length ct
+
+    b4 : ℕ
+    b4 = b3 + 4
+
+    len_all :
+        length (compile_stmt L (s_if_zero c t f)) ≡ length cc_code + 2 + length ct + 1 + length cf
+    len_all =
+        omega (length-append cc_code _, length-append c_hdr _, length-append ct _,
+          length-append c_jmp cf)
+
+    hcode_c : CodeAt cm base cc_code
+    hcode_c = code_at_append_left cm base cc_code _ hcode
+
+    rest1 : CodeAt cm b1 (c_hdr ++ (ct ++ (c_jmp ++ cf)))
+    rest1 = code_at_append_right cm base cc_code _ hcode
+
+    hcode_hdr : CodeAt cm b1 c_hdr
+    hcode_hdr = code_at_append_left cm b1 c_hdr _ rest1
+
+    rest2 : CodeAt cm b2 (ct ++ (c_jmp ++ cf))
+    rest2 = code_at_append_right cm b1 c_hdr _ rest1
+
+    hcode_t : CodeAt cm b2 ct
+    hcode_t = code_at_append_left cm b2 ct _ rest2
+
+    rest3 : CodeAt cm b3 (c_jmp ++ cf)
+    rest3 = code_at_append_right cm b2 ct _ rest2
+
+    hcode_jmp : CodeAt cm b3 c_jmp
+    hcode_jmp = code_at_append_left cm b3 c_jmp _ rest3
+
+    hcode_f : CodeAt cm b4 cf
+    hcode_f = code_at_append_right cm b3 c_jmp _ rest3
+
+    after_then_stopped :
+        (kc : ℕ) (st3 : CpuState) (reach3 : steps (kc + 1 + 1) cm cpu ≡ st3)
+        (eval_eq : eval_stmt (s_if_zero c t f) src ≡ eval_stmt t src) (kt : ℕ)
+        (outt : StmtOutcome fp L F b2 ct (eval_stmt t src) (steps kt cm st3))
+        → (eval_stmt t src).status ≢ running
+        → (k : ℕ) × StmtOutcome fp L F base
+            (compile_stmt L (s_if_zero c t f))
+            (eval_stmt (s_if_zero c t f) src)
+            (steps k cm cpu)
+    after_then_stopped kc st3 reach3 eval_eq kt outt hstop =
+        let reach4 : steps (kc + 1 + 1 + kt) cm cpu ≡ steps kt cm st3 = steps_then reach3 refl in
+        (kc + 1 + 1 + kt,
+          rw (reach4, eval_eq)
+            (record { matches = outt.matches; pc_if_running = λ hr. absurd (hstop hr) }))
+
+    after_then :
+        (kc : ℕ) (st3 : CpuState) (reach3 : steps (kc + 1 + 1) cm cpu ≡ st3)
+        (eval_eq : eval_stmt (s_if_zero c t f) src ≡ eval_stmt t src) (kt : ℕ)
+        (outt : StmtOutcome fp L F b2 ct (eval_stmt t src) (steps kt cm st3)) (th : RunStatus)
+        → (eval_stmt t src).status ≡ th
+        → (k : ℕ) × StmtOutcome fp L F base
+            (compile_stmt L (s_if_zero c t f))
+            (eval_stmt (s_if_zero c t f) src)
+            (steps k cm cpu)
+    after_then kc st3 reach3 eval_eq kt outt running hrunt =
+        let st4 = steps kt cm st3 in
+        let st4_pc : st4.pc ≡ b3 = outt.pc_if_running hrunt in
+        let st4_run : st4.status ≡ running = outt.matches.status_eq ∙ hrunt in
+        let f_jmp = code_at_singleton cm b3 _ hcode_jmp in
+        let st5 = step_fetch cm st4 in
+        let e5 : st5 ≡ exec_instr (B (length cf + 1)) st4 =
+          step_encoded_at cm st4 b3 (B (length cf + 1)) omega st4_run st4_pc f_jmp omega in
+        let se_ok : sign_extend 26 (length cf + 1) ≡ length cf + 1 =
+          sign_extend_pos 26 (length cf + 1) hf_off omega in
+        let st5_pc : st5.pc ≡ base + 4 * length (compile_stmt L (s_if_zero c t f)) =
+          rw (e5, se_ok, st4_pc) (omega len_all) in
+        let reach5 : steps (kc + 1 + 1 + kt + 1) cm cpu ≡ st5 =
+          steps_then_one (steps_then reach3 refl) refl in
+        (kc + 1 + 1 + kt + 1,
+          rw (reach5, eval_eq)
+            (record { matches = matches_set_pc outt.matches e5; pc_if_running = λ _. st5_pc }))
+    after_then kc st3 reach3 eval_eq kt outt (exited _) hext =
+        after_then_stopped kc st3 reach3 eval_eq kt outt λ hr. cc
+    after_then kc st3 reach3 eval_eq kt outt faulted hflt =
+        after_then_stopped kc st3 reach3 eval_eq kt outt λ hr. cc
+
+    split_dir : (is_z : Bool)
+        → eqb (eval_expr src.locals c) 0 ≡ is_z
+        → (kc : ℕ) (st2 st3 : CpuState) → st2.pc ≡ b1 + 4
+        → st3 ≡ exec_instr (BCond Ne (length ct + 2)) st2
+        → eval_cond Ne st2.flags ≡ not (eqb (eval_expr src.locals c) 0)
+        → MatchesState fp L F src st2
+        → steps (kc + 1 + 1) cm cpu ≡ st3
+        → (k : ℕ) × StmtOutcome fp L F base
+            (compile_stmt L (s_if_zero c t f))
+            (eval_stmt (s_if_zero c t f) src)
+            (steps k cm cpu)
+    split_dir true hz kc st2 st3 st2_pc e3 cond_ne mat2 reach3 =
+        let eval_eq : eval_stmt (s_if_zero c t f) src ≡ eval_stmt t src = rw (hrun, hz) refl in
+        let not_taken : eval_cond Ne st2.flags ≡ false = cond_ne ∙ ap not hz in
+        let st3_eq : st3 ≡ advance_pc st2 = rw (e3, not_taken) refl in
+        let mat3 = matches_set_pc mat2 st3_eq in
+        let st3_pc : st3.pc ≡ b2 = rw (st3_eq, st2_pc) (omega len_all) in
+        let (kt, outt) = run_t b2 st3 omega (omega len_all) hz hcode_t mat3 st3_pc in
+        after_then kc st3 reach3 eval_eq kt outt (eval_stmt t src).status refl
+    split_dir false hnz kc st2 st3 st2_pc e3 cond_ne mat2 reach3 =
+        let eval_eq : eval_stmt (s_if_zero c t f) src ≡ eval_stmt f src = rw (hrun, hnz) refl in
+        let taken : eval_cond Ne st2.flags ≡ true = cond_ne ∙ ap not hnz in
+        let se_ok : sign_extend 19 (length ct + 2) ≡ length ct + 2 =
+          sign_extend_pos 19 (length ct + 2) ht_off omega in
+        let st3_eq : st3 ≡ record st2 { pc = u64 (add64 st2.pc (mul64 (length ct + 2) 4)) } =
+          rw (e3, taken, se_ok) refl in
+        let st3_pc : st3.pc ≡ b4 = rw (st3_eq, st2_pc) (omega len_all) in
+        let mat3 = matches_set_pc mat2 st3_eq in
+        let (kf, outf) = run_f b4 st3 omega (omega len_all) hnz hcode_f mat3 st3_pc in
+        let reachf : steps (kc + 1 + 1 + kf) cm cpu ≡ steps kf cm st3 = steps_then reach3 refl in
+        (kc + 1 + 1 + kf,
+          rw (reachf, eval_eq)
+            (record {
+              matches = outf.matches;
+              pc_if_running = λ hr. outf.pc_if_running hr ∙ omega len_all;
+            }))
+
+    go_branch : (is_z : Bool)
+        → eqb (eval_expr src.locals c) 0 ≡ is_z
+        → (k : ℕ) × StmtOutcome fp L F base
+            (compile_stmt L (s_if_zero c t f))
+            (eval_stmt (s_if_zero c t f) src)
+            (steps k cm cpu)
+    go_branch is_z his_z =
+        let cpu_run : cpu.status ≡ running = mat.status_eq ∙ hrun in
+        let (kc, oc) =
+          compile_expr_correct c L F 0 fp base src.locals cm cpu halign hLF hF hmem (omega len_all)
+            wfc hcode_c hpc cpu_run mat.fp_eq mat.locals_match in
+        let st1 = steps kc cm cpu in
+        let f_cmp = code_at_head cm b1 _ _ hcode_hdr in
+        let f_bcond = code_at_singleton cm (b1 + 4) _ (code_at_tail cm b1 _ _ hcode_hdr) in
+        let st2 = step_fetch cm st1 in
+        let e2 : st2 ≡ exec_instr (CmpReg X0 XZR) st1 =
+          step_encoded_at cm st1 b1 (CmpReg X0 XZR) omega oc.still_running oc.pc_end f_cmp
+            (omega, omega, omega) in
+        let st2_pc : st2.pc ≡ b1 + 4 = rw (e2, oc.pc_end) (omega len_all) in
+        let st2_run : st2.status ≡ running = rw e2 oc.still_running in
+        let st2_fl : st2.flags ≡ subs_flags (eval_expr src.locals c) 0 =
+          rw e2 (ap (λ x. subs_flags x 0) oc.res_x0) in
+        let st3 = step_fetch cm st2 in
+        let e3 : st3 ≡ exec_instr (BCond Ne (length ct + 2)) st2 =
+          step_encoded_at cm st2 (b1 + 4) (BCond Ne (length ct + 2)) omega st2_run st2_pc f_bcond
+            omega in
+        let cond_ne : eval_cond Ne st2.flags ≡ not (eqb (eval_expr src.locals c) 0) =
+          ap (eval_cond Ne) st2_fl
+          ∙ eval_cond_ne_subs (eval_expr src.locals c) 0
+          ∙ ap (λ x. not (eqb x 0)) (u64_of_lt _ (eval_expr_lt src.locals c)) in
+        let mat2 : MatchesState fp L F src st2 = record {
+          fp_eq = rw e2 oc.fp_kept;
+          locals_match = λ k hk. rw e2 (oc.mem_pres.slots_eq k omega ∙ mat.locals_match k hk);
+          ext_mem_match = λ a ha. rw e2 (oc.mem_pres.ext_eq a ha ∙ mat.ext_mem_match a ha);
+          status_eq = st2_run ∙ sym hrun;
+          trace_eq = rw e2 (oc.trace_kept ∙ mat.trace_eq);
+          x0_on_exit = λ _ hex. absurd cc;
+        } in
+        let reach3 : steps (kc + 1 + 1) cm cpu ≡ st3 =
+          steps_then_one (steps_then_one refl refl) refl in
+        split_dir is_z his_z kc st2 st3 st2_pc e3 cond_ne mat2 reach3
+
+stmt_assign_run :
+    (slot : ℕ) (e : Expr) (fp L F base : ℕ) (src : SrcState) (cm : CodeMem) (cpu : CpuState)
+    → base % 4 ≡ 0
+    → L ≤ F
+    → F ≤ 4096
+    → fp + 8 * F < 2 ^ 64
+    → base + 4 * length (compile_stmt L (s_assign slot e)) < 2 ^ 64
+    → slot < L
+    → ExprWF L F 0 e
+    → CodeAt cm base (compile_stmt L (s_assign slot e))
+    → MatchesState fp L F src cpu
+    → src.status ≡ running
+    → cpu.pc ≡ base
+    → (k : ℕ) × StmtOutcome fp L F base
+        (compile_stmt L (s_assign slot e))
+        (eval_stmt (s_assign slot e) src)
+        (steps k cm cpu)
+stmt_assign_run slot e fp L F base src cm cpu halign hLF hF hmem hpc_ok hslot wfe hcode mat hrun
+      hpc =
+    let ce = compile_expr L 0 e in
+    let c_str = [ encode (StrOff X0 FP slot) ] in
+    let hcode_e = code_at_append_left cm base ce c_str hcode in
+    let hcode_str = code_at_append_right cm base ce c_str hcode in
+    let b1 = base + 4 * length ce in
+    let len_eq : length (ce ++ c_str) ≡ length ce + 1 = length-append ce c_str in
+    let cpu_run : cpu.status ≡ running = mat.status_eq ∙ hrun in
+    let (ke, oe) =
+      compile_expr_correct e L F 0 fp base src.locals cm cpu halign hLF hF hmem omega wfe hcode_e
+        hpc cpu_run mat.fp_eq mat.locals_match in
+    let s1 = steps ke cm cpu in
+    let (p2, fp2, m2, r2, tr2) =
+      step_str_slot cm s1 b1 fp F slot omega omega hF hmem omega
+        (code_at_singleton cm b1 _ hcode_str) oe.pc_end oe.still_running oe.fp_kept in
+    let s2 = step_fetch cm s1 in
+    let reach : steps (ke + 1) cm cpu ≡ s2 = steps_then_one refl refl in
+    let v = eval_expr src.locals e in
+    let eval_eq : eval_stmt (s_assign slot e) src
+        ≡ record src { locals = λ k. cond (eqb k slot) (u64 v) (src.locals k) } =
+      rw hrun refl in
+    let x1_eq : u64 (read_zr s1 X0) ≡ u64 (u64 v) =
+      u64_of_lt _ (read_zr_lt s1 X0)
+      ∙ oe.res_x0
+      ∙ sym (u64_of_lt _ (eval_expr_lt src.locals e))
+      ∙ sym (u64_idem v) in
+    let loc_ok : (k : ℕ)
+        → k < L
+        → read64 s2.mem (fp + 8 * k) ≡ u64 (cond (eqb k slot) (u64 v) (src.locals k)) =
+      λ k hk.
+        rw m2 (slot_write_read s1.mem fp slot k (read_zr s1 X0))
+        ∙ cond_u64_eq (eqb k slot) _ _ (u64 v) (src.locals k) x1_eq
+            (oe.mem_pres.slots_eq k omega ∙ mat.locals_match k hk) in
+    let ext_ok : (a : ℕ)
+        → ((a < fp) ⊎ (fp + 8 * F ≤ a))
+        → read_byte s2.mem a ≡ read_byte src.mem a =
+      λ a ha.
+        let p_wr = mem_pres_write_slot fp 0 F slot (read_zr s1 X0) s1.mem omega omega in
+        rw m2 (p_wr.ext_eq a ha) ∙ oe.mem_pres.ext_eq a ha ∙ mat.ext_mem_match a ha in
+    (ke + 1,
+      rw (reach, eval_eq)
+        (record {
+          matches = record {
+            fp_eq = fp2;
+            locals_match = loc_ok;
+            ext_mem_match = ext_ok;
+            status_eq = r2 ∙ sym hrun;
+            trace_eq = tr2 ∙ oe.trace_kept ∙ mat.trace_eq;
+            x0_on_exit = λ _ hex. absurd cc;
+          };
+          pc_if_running = λ _. p2 ∙ omega;
+        }))
+
+pub compile_stmt_correct :
+    (s : Stmt) (fp locals_cap frame_slots base : ℕ) (src : SrcState) (cm : CodeMem) (cpu : CpuState)
+    → base % 4 ≡ 0
+    → locals_cap ≤ frame_slots
+    → frame_slots ≤ 4096
+    → fp + 8 * frame_slots < 2 ^ 64
+    → base + 4 * length (compile_stmt locals_cap s) < 2 ^ 64
+    → StmtSafe fp locals_cap frame_slots src s
+    → CodeAt cm base (compile_stmt locals_cap s)
+    → MatchesState fp locals_cap frame_slots src cpu
+    → (src.status ≡ running → cpu.pc ≡ base)
+    → (k : ℕ) × StmtOutcome fp locals_cap frame_slots base
+        (compile_stmt locals_cap s)
+        (eval_stmt s src)
+        (steps k cm cpu)
+compile_stmt_correct s_skip fp L F base src cm cpu halign hLF hF hmem hpc_ok _ hcode mat hpc = (0,
+    record {
+      matches = rw (steps_zero cm cpu) mat;
+      pc_if_running = λ hr. rw (steps_zero cm cpu) (hpc hr ∙ omega);
+    })
+compile_stmt_correct (s_seq s1 s2) fp L F base src cm cpu halign hLF hF hmem hpc_ok (safe1, safe2)
+      hcode mat hpc =
+    let c1 = compile_stmt L s1 in
+    let c2 = compile_stmt L s2 in
+    let hcode1 = code_at_append_left cm base c1 c2 hcode in
+    let hcode2 = code_at_append_right cm base c1 c2 hcode in
+    let len_seq : length (c1 ++ c2) ≡ length c1 + length c2 = length-append c1 c2 in
+    let (k1, out1) =
+      compile_stmt_correct s1 fp L F base src cm cpu halign hLF hF hmem omega safe1 hcode1 mat
+        hpc in
+    let src1 = eval_stmt s1 src in
+    let cpu1 = steps k1 cm cpu in
+    let (k2, out2) =
+      stmt_if_running s2 fp L F (base + 4 * length c1) src1 cm cpu1 out1.matches λ hrun1.
+        compile_stmt_correct s2 fp L F (base + 4 * length c1) src1 cm cpu1 omega hLF hF hmem omega
+          (safe2 hrun1) hcode2 out1.matches out1.pc_if_running in
+    (k1 + k2,
+      record {
+        matches = rw (steps_add k1 k2 cm cpu) out2.matches;
+        pc_if_running = λ hr. rw (steps_add k1 k2 cm cpu) (out2.pc_if_running hr ∙ omega);
+      })
+compile_stmt_correct (s_assign slot e) fp L F base src cm cpu halign hLF hF hmem hpc_ok (hslot, wfe)
+      hcode mat hpc =
+    stmt_if_running (s_assign slot e) fp L F base src cm cpu mat λ hrun.
+      stmt_assign_run slot e fp L F base src cm cpu halign hLF hF hmem hpc_ok hslot wfe hcode mat
+        hrun (hpc hrun)
+compile_stmt_correct (s_if_zero c t f) fp L F base src cm cpu halign hLF hF hmem hpc_ok
+      (wfc, ht_off, hf_off, safet, safef) hcode mat hpc =
+    stmt_if_running (s_if_zero c t f) fp L F base src cm cpu mat λ hrun.
+      stmt_if_zero_run c t f fp L F base src cm cpu halign hLF hF hmem hpc_ok wfc ht_off hf_off
+        hcode mat hrun (hpc hrun)
+        (λ bt ct hat hbt htz hct mt pct.
+          compile_stmt_correct t fp L F bt src cm ct hat hLF hF hmem hbt (safet htz) hct mt
+            λ _. pct)
+        λ bf cf haf hbf hfz hcf mf pcf.
+          compile_stmt_correct f fp L F bf src cm cf haf hLF hF hmem hbf (safef hfz) hcf mf λ _. pcf
+compile_stmt_correct (s_write fd_e buf_e len_e) fp L F base src cm cpu halign hLF hF hmem hpc_ok
+      (hsp, wffd, wfbuf, wflen, hbound, hdisj) hcode mat hpc =
+    stmt_if_running (s_write fd_e buf_e len_e) fp L F base src cm cpu mat λ hrun.
+      stmt_write_run fd_e buf_e len_e fp L F base src cm cpu halign hLF hF hmem hpc_ok hsp wffd
+        wfbuf wflen hbound hdisj hcode mat hrun (hpc hrun)
+compile_stmt_correct (s_exit e) fp L F base src cm cpu halign hLF hF hmem hpc_ok wfe hcode mat hpc =
+    stmt_if_running (s_exit e) fp L F base src cm cpu mat λ hrun.
+      stmt_exit_run e fp L F base src cm cpu halign hLF hF hmem hpc_ok wfe hcode mat hrun (hpc hrun)
+
+-- ---- Static 32-bit word encodability (`AllWordsU32` & `compile_prog_all_u32`)
+
+-- Every emitted machine word in `words` is a valid 32-bit unsigned value (`< 2 ^ 32`).
+-- Kept shut so `_` in `all_u32_cons`/`all_u32_append`/`all_u32_instr` unifies by list shape.
+pub AllWordsU32 : List ℕ → Type 0
+AllWordsU32 words = (i : ℕ) → i < length words → get_or words i 0 < 2 ^ 32
+
+pub all_words_u32_at :
+    (words : List ℕ) → AllWordsU32 words → (i : ℕ) → i < length words → get_or words i 0 < 2 ^ 32
+unfolding AllWordsU32
+all_words_u32_at words h = h
+
+all_u32_nil : AllWordsU32 []
+unfolding AllWordsU32
+all_u32_nil i hi = absurd omega
+
+all_u32_cons : (w : ℕ) (ws : List ℕ) → w < 2 ^ 32 → AllWordsU32 ws → AllWordsU32 (w ∷ ws)
+unfolding AllWordsU32
+all_u32_cons w ws hw hws zero _ = hw
+all_u32_cons w ws hw hws (suc i) hi = hws i omega
+
+all_u32_append : (w1 w2 : List ℕ) → AllWordsU32 w1 → AllWordsU32 w2 → AllWordsU32 (w1 ++ w2)
+unfolding AllWordsU32
+all_u32_append w1 w2 h1 h2 i hi = elim (dec_lt i (length w1)) [
+  | yes hlt ↦ rw (get_or-append w1 w2 0 i hlt) (h1 i hlt)
+  | no hge ↦
+      rw (get_or-append_right w1 w2 0 i omega) (h2 (i - length w1) (omega (length-append w1 w2)))
+]
+
+all_u32_instr :
+    (i : Instr) (ws : List ℕ) → WellFormed i → AllWordsU32 ws → AllWordsU32 (encode i ∷ ws)
+all_u32_instr i ws wf hws = all_u32_cons (encode i) ws (encode_lt i wf) hws
+
+compile_const_all_u32 : (rd n : ℕ) → rd < 32 → AllWordsU32 (compile_const rd n)
+compile_const_all_u32 rd n hrd = go (ltb (u64 n) (2 ^ 16)) refl
+  where
+    go : (b : Bool) → ltb (u64 n) (2 ^ 16) ≡ b → AllWordsU32 (compile_const rd n)
+    go true hb =
+        let hlt : u64 n < 2 ^ 16 = grind_qf in
+        rw hb (all_u32_instr (MovZ rd (u64 n) 0) [] (hrd, hlt, omega) all_u32_nil)
+    go false hb =
+        let v = u64 n in
+        rw hb (
+          all_u32_instr (MovZ rd (v % 2 ^ 16) 0) _ (hrd, omega, omega)
+            (all_u32_instr (MovK rd (v / 2 ^ 16 % 2 ^ 16) 1) _ (hrd, omega, omega)
+              (all_u32_instr (MovK rd (v / 2 ^ 32 % 2 ^ 16) 2) _ (hrd, omega, omega)
+                (all_u32_instr (MovK rd (v / 2 ^ 48 % 2 ^ 16) 3) [] (hrd, omega, omega)
+                  all_u32_nil))))
+
+compile_expr_all_u32 :
+    (e : Expr) (L F d : ℕ) → L ≤ F → F ≤ 4096 → ExprWF L F d e → AllWordsU32 (compile_expr L d e)
+compile_expr_all_u32 (e_const n) L F d hLF hF _ = compile_const_all_u32 X0 n omega
+compile_expr_all_u32 (e_local slot) L F d hLF hF wf =
+    all_u32_instr (LdrOff X0 FP slot) [] (omega, omega, omega) all_u32_nil
+compile_expr_all_u32 (e_binop op l r) L F d hLF hF (hd, wfl, wfr) =
+    all_u32_append _ _ (compile_expr_all_u32 l L F d hLF hF wfl) (
+      all_u32_append _ _ (all_u32_instr (StrOff X0 FP (L + d)) [] (omega, omega, omega) all_u32_nil)
+        (all_u32_append _ _ (compile_expr_all_u32 r L F (suc d) hLF hF wfr) (
+          all_u32_instr (LdrOff X1 FP (L + d)) _ (omega, omega, omega)
+            (all_u32_instr (binop_instr op X0 X1 X0) [] (binop_instr_wf op) all_u32_nil))))
+compile_expr_all_u32 (e_if_eq a b t f) L F d hLF hF (hd, wfa, wfb, wft, wff) =
+    all_u32_append _ _ (compile_expr_all_u32 a L F d hLF hF wfa) (
+      all_u32_append _ _ (all_u32_instr (StrOff X0 FP (L + d)) [] (omega, omega, omega) all_u32_nil)
+        (all_u32_append _ _ (compile_expr_all_u32 b L F (suc d) hLF hF wfb) (
+          all_u32_append _ _
+            (all_u32_instr (StrOff X0 FP (L + suc d)) [] (omega, omega, omega) all_u32_nil)
+            (all_u32_append _ _ (compile_expr_all_u32 t L F (suc (suc d)) hLF hF wft) (
+              all_u32_append _ _
+                (all_u32_instr (StrOff X0 FP (L + suc (suc d))) [] (omega, omega, omega)
+                  all_u32_nil)
+                (all_u32_append _ _ (compile_expr_all_u32 f L F (suc (suc (suc d))) hLF hF wff) (
+                  all_u32_instr (LdrOff X2 FP (L + d)) _ (omega, omega, omega)
+                    (all_u32_instr (LdrOff X3 FP (L + suc d)) _ (omega, omega, omega)
+                      (all_u32_instr (CmpReg X2 X3) _ (omega, omega, omega)
+                        (all_u32_instr (LdrOff X1 FP (L + suc (suc d))) _ (omega, omega, omega)
+                          (all_u32_instr (CSel X0 X1 X0 Eq) [] (omega, omega, omega)
+                            all_u32_nil)))))))))))
+
+compile_stmt_all_u32 :
+    (s : Stmt) (L F : ℕ) → L ≤ F → F ≤ 4096 → StmtEncodable L F s → AllWordsU32 (compile_stmt L s)
+compile_stmt_all_u32 s_skip L F hLF hF _ = all_u32_nil
+compile_stmt_all_u32 (s_seq s1 s2) L F hLF hF (e1, e2) =
+    all_u32_append _ _ (compile_stmt_all_u32 s1 L F hLF hF e1)
+      (compile_stmt_all_u32 s2 L F hLF hF e2)
+compile_stmt_all_u32 (s_assign slot e) L F hLF hF (hslot, wfe) =
+    all_u32_append _ _ (compile_expr_all_u32 e L F 0 hLF hF wfe)
+      (all_u32_instr (StrOff X0 FP slot) [] (omega, omega, omega) all_u32_nil)
+compile_stmt_all_u32 (s_if_zero c t f) L F hLF hF (wfc, ht_off, hf_off, et, ef) =
+    all_u32_append _ _ (compile_expr_all_u32 c L F 0 hLF hF wfc) (
+      all_u32_append _ _
+        (all_u32_instr (CmpReg X0 XZR) _ (omega, omega, omega)
+          (all_u32_instr (BCond Ne (length (compile_stmt L t) + 2)) [] omega all_u32_nil))
+        (all_u32_append _ _ (compile_stmt_all_u32 t L F hLF hF et) (
+          all_u32_append _ _
+            (all_u32_instr (B (length (compile_stmt L f) + 1)) [] omega all_u32_nil)
+            (compile_stmt_all_u32 f L F hLF hF ef))))
+compile_stmt_all_u32 (s_write fd_e buf_e len_e) L F hLF hF (hsp, wffd, wfbuf, wflen) =
+    all_u32_append _ _ (compile_expr_all_u32 fd_e L F 0 hLF hF wffd) (
+      all_u32_append _ _ (all_u32_instr (StrOff X0 FP L) [] (omega, omega, omega) all_u32_nil) (
+        all_u32_append _ _ (compile_expr_all_u32 buf_e L F 1 hLF hF wfbuf) (
+          all_u32_append _ _
+            (all_u32_instr (StrOff X0 FP (L + 1)) [] (omega, omega, omega) all_u32_nil)
+            (all_u32_append _ _ (compile_expr_all_u32 len_e L F 2 hLF hF wflen) (
+              all_u32_instr (MovReg X2 X0) _ (omega, omega, omega)
+                (all_u32_instr (LdrOff X1 FP (L + 1)) _ (omega, omega, omega)
+                  (all_u32_instr (LdrOff X0 FP L) _ (omega, omega, omega)
+                    (all_u32_instr (MovZ X8 sys_write 0) _ (omega, omega, omega)
+                      (all_u32_instr (Svc 0) [] omega all_u32_nil)))))))))
+compile_stmt_all_u32 (s_exit e) L F hLF hF wfe =
+    all_u32_append _ _ (compile_expr_all_u32 e L F 0 hLF hF wfe) (
+      all_u32_instr (MovZ X8 sys_exit_group 0) _ (omega, omega, omega)
+        (all_u32_instr (Svc 0) [] omega all_u32_nil))
+
+-- Unconditional static 32-bit encodability theorem: every emitted word in `compile_prog p`
+-- (including unreachable branches and tails) is strictly `< 2 ^ 32`.
+pub compile_prog_all_u32 : (p : Prog) (frame_slots : ℕ)
+    → p.num_locals ≤ frame_slots
+    → frame_slots ≤ 4096
+    → StmtEncodable p.num_locals frame_slots p.body
+    → ExprWF p.num_locals frame_slots 0 p.result
+    → AllWordsU32 (compile_prog p)
+compile_prog_all_u32 p F hLF hF enc_body wf_res =
+    compile_stmt_all_u32 (prog_stmt p) p.num_locals F hLF hF (enc_body, wf_res)
+
+-- ---- End-to-End Refinement Relation (`IsCompiledFrom`) & Main Theorem (`compile_prog_correct`)
+
+-- Refinement relation stating that every emitted word in `words` is a valid 32-bit word
+-- and that loading `words` at `base` and stepping the AArch64 fetch-decode-execute machine
+-- from `cpu0` terminates in a clean `exited` state whose exit status, raw 64-bit `X0`, and
+-- Linux syscall trace match `eval_prog p src0`.
+pub record IsCompiledFrom (p : Prog) (words : List ℕ) (base : ℕ) (src0 : SrcState) (cpu0 : CpuState)
+    : Type 0 where
+  pub all_words_u32 : AllWordsU32 words
+  pub step_count : ℕ
+  pub final_exited :
+      (code : ℕ) × ((steps step_count (load_code base words) cpu0).status ≡ exited code)
+  pub final_status :
+      (steps step_count (load_code base words) cpu0).status ≡ (eval_prog p src0).status
+  pub final_x0 :
+      read_zr (steps step_count (load_code base words) cpu0) X0 ≡ (eval_prog p src0).exit_val
+  pub final_trace : (steps step_count (load_code base words) cpu0).trace ≡ (eval_prog p src0).trace
+
+-- End-to-end verified compiler theorem: `compile_prog p` satisfies
+-- `IsCompiledFrom p (compile_prog p) base src0 cpu0` for every well-formed program `p`.
+pub compile_prog_correct : (p : Prog) (base fp frame_slots : ℕ) (src0 : SrcState) (cpu0 : CpuState)
+    → ProgWF base fp frame_slots src0 p
+    → MatchesState fp p.num_locals frame_slots src0 cpu0
+    → src0.status ≡ running
+    → cpu0.pc ≡ base
+    → IsCompiledFrom p (compile_prog p) base src0 cpu0
+compile_prog_correct p base fp F src0 cpu0
+      (halign, hLF, hF, hmem, hpc_ok, enc_body, safe_body, wf_res) mat hrun0 hpc0 =
+    let cm = load_code base (compile_prog p) in
+    let hcode = code_at_load base (compile_prog p) halign in
+    let (k, out) =
+      compile_stmt_correct (prog_stmt p) fp p.num_locals F base src0 cm cpu0 halign hLF hF hmem
+        hpc_ok (safe_body, λ _. wf_res) hcode mat λ _. hpc0 in
+    let (code, hexit) = eval_prog_exits p src0 hrun0 in
+    record {
+      all_words_u32 = compile_prog_all_u32 p F hLF hF enc_body wf_res;
+      step_count = k;
+      final_exited = (code, out.matches.status_eq ∙ hexit);
+      final_status = out.matches.status_eq;
+      final_x0 = out.matches.x0_on_exit code hexit;
+      final_trace = out.matches.trace_eq;
+    }
+
+-- ---- Concrete instantiated end-to-end theorems
+
+abbrev pub example_init_cpu : CpuState
+example_init_cpu = record (init_cpu 0x100000 0x400000 empty_mem) {
+  regs = λ r. cond (eqb r FP) 0x100000 0;
+}
+
+example_init_matches : (L F : ℕ) → MatchesState 0x100000 L F (init_src empty_mem) example_init_cpu
+example_init_matches L F = record {
+  fp_eq = refl;
+  locals_match = λ _ _. refl;
+  ext_mem_match = λ _ _. refl;
+  status_eq = refl;
+  trace_eq = refl;
+  x0_on_exit = λ _ hex. absurd cc;
+}
+
+pub example_prog_refinement :
+    IsCompiledFrom example_prog
+      (compile_prog example_prog)
+      0x400000
+      (init_src empty_mem)
+      example_init_cpu
+example_prog_refinement =
+    compile_prog_correct example_prog 0x400000 0x100000 16 (init_src empty_mem) example_init_cpu
+      (refl, omega, omega, omega, omega, ((omega, tt), (omega, (omega, omega, tt))),
+        ((omega, tt), λ _. (omega, (omega, omega, tt))), omega)
+      (example_init_matches 2 16) refl refl
+
+pub example_prog_returns_42 :
+    read_zr
+      (steps example_prog_refinement.step_count
+        (load_code 0x400000 (compile_prog example_prog))
+        example_init_cpu)
+      X0
+    ≡ 42
+example_prog_returns_42 = example_prog_refinement.final_x0
+
+pub example_prog_exits_42 :
+    (steps example_prog_refinement.step_count
+      (load_code 0x400000 (compile_prog example_prog))
+      example_init_cpu).status
+    ≡ exited 42
+example_prog_exits_42 = example_prog_refinement.final_status
+
+-- Concrete `s_write` example discharging `base % 4 ≡ 0`, `buf + len ≤ 2^64`, and frame disjointness.
+abbrev pub example_write_prog : Prog
+example_write_prog = record {
+  num_locals = 0;
+  body = s_write (e_const 1) (e_const 0x200000) (e_const 4);
+  result = e_const 0;
+}
+
+pub example_write_refinement :
+    IsCompiledFrom example_write_prog
+      (compile_prog example_write_prog)
+      0x400000
+      (init_src empty_mem)
+      example_init_cpu
+example_write_refinement =
+    compile_prog_correct example_write_prog 0x400000 0x100000 16 (init_src empty_mem)
+      example_init_cpu (refl, omega, omega, omega, omega, (omega, tt, tt, tt),
+        (omega, tt, tt, tt, omega, inr (inr omega)), tt)
+      (example_init_matches 0 16) refl refl

@@ -1,0 +1,5 @@
+[package]
+name = "rattle-arm-isa"
+edition.workspace = true
+version.workspace = true
+license.workspace = true

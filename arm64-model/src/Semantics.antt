@@ -1,0 +1,211 @@
+-- Small-step AArch64 operational semantics: instruction execution (`exec_instr`),
+-- 4-byte aligned code memory & fetch-decode-execute step (`step_fetch`), multi-step
+-- execution (`steps`), Linux AArch64 `svc #0` syscalls (`write = 64`, `exit_group = 94`),
+-- and composition lemmas.
+--
+-- Environment assumptions:
+-- - `sys_write` models a successful complete write returning `len` in `X0` and recording
+--   `ev_write fd bytes` in the trace (no partial writes or EAGAIN/EINTR).
+-- - `sys_exit_group` records the Linux 8-bit exit status (`X0 % 256`) in `status` and
+--   `ev_exit`, while leaving the full 64-bit `X0` register untouched.
+-- - Unsupported `svc` traps (non-zero `imm16` or unknown `X8`), unaligned PC (`pc % 4 ≢ 0`),
+--   unmapped PC, and illegal instruction encodings transition to `status = faulted`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from arm64.Bits use add64, and64, eor64, movk_insert, mul64, orr64, sign_extend, sub64, udiv64
+from arm64.Instr use
+    AddImm, AddReg, AndReg, B, BCond, CSel, EorReg, Instr, LdrOff, MovK, MovZ, Mul, Nop, OrrReg,
+    Ret, StrOff, SubImm, SubReg, SubsReg, Svc, UDiv, WellFormed, decode, decode-encode, encode
+from arm64.State use
+    CpuState, LR, RunStatus, X0, X1, X2, X8, advance_pc, append_event, ev_exit, ev_write, eval_cond,
+    exited, faulted, read64, read_bytes, read_sp, read_zr, running, set_flags, set_mem, set_pc,
+    subs_flags, write64, write_sp, write_zr
+from native.Bool use eqb, leb
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, length,
+    length-append
+from native.Nat use suc-add, zero-add
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- Linux AArch64 syscall numbers
+
+abbrev pub sys_write : ℕ
+sys_write = 64
+
+abbrev pub sys_exit_group : ℕ
+sys_exit_group = 94
+
+-- ---- Instruction execution semantics (`exec_instr`)
+
+abbrev pub exec_svc : ℕ → CpuState → CpuState
+exec_svc imm16 s =
+    cond (eqb imm16 0)
+      (cond (eqb (read_zr s X8) sys_write)
+        (let fd = read_zr s X0 in
+          let buf = read_zr s X1 in
+          let len = read_zr s X2 in
+          let bytes = read_bytes s.mem buf len in
+          write_zr X0 len (append_event (ev_write fd bytes) (advance_pc s)))
+        (cond (eqb (read_zr s X8) sys_exit_group)
+          (let code = read_zr s X0 % 256 in
+            record (append_event (ev_exit code) (advance_pc s)) { status = exited code })
+          (record s { status = faulted })))
+      (record s { status = faulted })
+
+abbrev pub exec_instr : Instr → CpuState → CpuState
+exec_instr (MovZ rd imm16 hw) s = write_zr rd (imm16 % 2 ^ 16 * 2 ^ (16 * (hw % 4))) (advance_pc s)
+exec_instr (MovK rd imm16 hw) s = write_zr rd (movk_insert (read_zr s rd) imm16 hw) (advance_pc s)
+exec_instr (AddReg rd rn rm) s = write_zr rd (add64 (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_instr (SubReg rd rn rm) s = write_zr rd (sub64 (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_instr (SubsReg rd rn rm) s =
+    let a = read_zr s rn in
+    let b = read_zr s rm in write_zr rd (sub64 a b) (set_flags (subs_flags a b) (advance_pc s))
+exec_instr (AddImm rd rn imm12) s =
+    write_sp rd (add64 (read_sp s rn) (imm12 % 2 ^ 12)) (advance_pc s)
+exec_instr (SubImm rd rn imm12) s =
+    write_sp rd (sub64 (read_sp s rn) (imm12 % 2 ^ 12)) (advance_pc s)
+exec_instr (Mul rd rn rm) s = write_zr rd (mul64 (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_instr (UDiv rd rn rm) s = write_zr rd (udiv64 (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_instr (AndReg rd rn rm) s = write_zr rd (and64 (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_instr (OrrReg rd rn rm) s = write_zr rd (orr64 (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_instr (EorReg rd rn rm) s = write_zr rd (eor64 (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_instr (CSel rd rn rm c) s =
+    write_zr rd (cond (eval_cond c s.flags) (read_zr s rn) (read_zr s rm)) (advance_pc s)
+exec_instr (LdrOff rt rn imm12) s =
+    write_zr rt (read64 s.mem (add64 (read_sp s rn) (imm12 % 2 ^ 12 * 8))) (advance_pc s)
+exec_instr (StrOff rt rn imm12) s =
+    set_mem (write64 s.mem (add64 (read_sp s rn) (imm12 % 2 ^ 12 * 8)) (read_zr s rt))
+      (advance_pc s)
+exec_instr (B off26) s = set_pc (add64 s.pc (mul64 (sign_extend 26 off26) 4)) s
+exec_instr (BCond c off19) s =
+    cond (eval_cond c s.flags) (set_pc (add64 s.pc (mul64 (sign_extend 19 off19) 4)) s)
+      (advance_pc s)
+exec_instr Ret s = set_pc (read_zr s LR) s
+exec_instr (Svc imm16) s = exec_svc imm16 s
+exec_instr Nop s = advance_pc s
+
+-- ---- Code memory and placement predicate `CodeAt`
+
+abbrev pub CodeMem : Type 0
+CodeMem = ℕ → Option ℕ
+
+-- Load 32-bit encoded AArch64 words starting at 4-byte aligned byte address `base`.
+abbrev pub load_code : (base : ℕ) → List ℕ → CodeMem
+load_code base words pc =
+    cond (eqb (pc % 4) 0 && leb base pc && eqb ((pc - base) % 4) 0)
+      (get_elem? words ((pc - base) / 4)) none
+
+-- `CodeAt cm base words` means `words` sits verbatim in `cm` starting at byte address `base`.
+-- Kept shut so `_` in `code_at_head`/`code_at_tail`/`code_at_append_*` unifies directly by list shape.
+pub CodeAt : CodeMem → (base : ℕ) → List ℕ → Type 0
+CodeAt cm base words = (i : ℕ) → i < length words → cm (base + 4 * i) ≡ some (get_or words i 0)
+
+pub code_at_load :
+    (base : ℕ) (words : List ℕ) → base % 4 ≡ 0 → CodeAt (load_code base words) base words
+unfolding CodeAt
+code_at_load base words halign i h =
+    let cond_ok : (eqb ((base + 4 * i) % 4) 0
+          && leb base (base + 4 * i)
+          && eqb ((base + 4 * i - base) % 4) 0)
+        ≡ true =
+      grind_qf in
+    let idx_ok : (base + 4 * i - base) / 4 ≡ i = omega in
+    rw (cond_ok, idx_ok) (get_elem?-eq-get_or words 0 h)
+
+pub code_at_head :
+    (cm : CodeMem) (base w : ℕ) (ws : List ℕ) → CodeAt cm base (w ∷ ws) → cm base ≡ some w
+unfolding CodeAt
+code_at_head cm base w ws h = let a0 : base ≡ base + 4 * 0 = omega in ap cm a0 ∙ h 0 omega
+
+pub code_at_tail :
+    (cm : CodeMem) (base w : ℕ) (ws : List ℕ) → CodeAt cm base (w ∷ ws) → CodeAt cm (base + 4) ws
+unfolding CodeAt
+code_at_tail cm base w ws h i hi =
+    let ai : base + 4 + 4 * i ≡ base + 4 * suc i = omega in ap cm ai ∙ h (suc i) omega
+
+pub code_at_singleton : (cm : CodeMem) (base w : ℕ) → CodeAt cm base [ w ] → cm base ≡ some w
+code_at_singleton cm base w h = code_at_head cm base w [] h
+
+pub code_at_append_left :
+    (cm : CodeMem) (base : ℕ) (w1 w2 : List ℕ) → CodeAt cm base (w1 ++ w2) → CodeAt cm base w1
+unfolding CodeAt
+code_at_append_left cm base w1 w2 h i hi =
+    h i (omega (length-append w1 w2)) ∙ ap some (get_or-append w1 w2 0 i hi)
+
+pub code_at_append_right : (cm : CodeMem) (base : ℕ) (w1 w2 : List ℕ)
+    → CodeAt cm base (w1 ++ w2)
+    → CodeAt cm (base + 4 * length w1) w2
+unfolding CodeAt
+code_at_append_right cm base w1 w2 h i hi =
+    let ai : base + 4 * length w1 + 4 * i ≡ base + 4 * (length w1 + i) = omega in
+    let step1 = ap cm ai ∙ h (length w1 + i) (omega (length-append w1 w2)) in
+    let sub_eq : length w1 + i - length w1 ≡ i = omega in
+    step1
+    ∙ ap some (get_or-append_right w1 w2 0 (length w1 + i) omega ∙ ap (λ k. get_or w2 k 0) sub_eq)
+
+-- ---- Fetch-decode-execute small-step relation & multi-step execution
+
+unfoldable pub step_fetch : CodeMem → CpuState → CpuState
+step_fetch cm s = elim s.status [
+  | running ↦
+      cond (eqb (s.pc % 4) 0)
+        (elim (cm s.pc) [
+          | none ↦ record s { status = faulted }
+          | some word ↦ elim (decode word) [
+            | none ↦ record s { status = faulted }
+            | some instr ↦ exec_instr instr s
+          ]
+        ])
+        (record s { status = faulted })
+  | exited _ ↦ s
+  | faulted ↦ s
+]
+
+unfoldable pub steps : ℕ → CodeMem → CpuState → CpuState
+steps zero cm s = s
+steps (suc n) cm s = steps n cm (step_fetch cm s)
+
+-- ---- Core operational lemmas
+
+pub step_fetch_stopped : (cm : CodeMem) (s : CpuState) → s.status ≢ running → step_fetch cm s ≡ s
+unfolding step_fetch
+step_fetch_stopped cm s h = go s.status refl
+  where
+    go : (st : RunStatus) → s.status ≡ st → step_fetch cm s ≡ s
+    go running hrun = absurd (h hrun)
+    go (exited _) hex = rw hex refl
+    go faulted hflt = rw hflt refl
+
+pub steps_stopped : (n : ℕ) (cm : CodeMem) (s : CpuState) → s.status ≢ running → steps n cm s ≡ s
+unfolding steps
+steps_stopped zero cm s h = refl
+steps_stopped (suc n) cm s h = ap (steps n cm) (step_fetch_stopped cm s h) ∙ steps_stopped n cm s h
+
+pub step_fetch_encoded : (cm : CodeMem) (s : CpuState) (i : Instr)
+    → s.status ≡ running
+    → s.pc % 4 ≡ 0
+    → cm s.pc ≡ some (encode i)
+    → WellFormed i
+    → step_fetch cm s ≡ exec_instr i s
+unfolding step_fetch
+step_fetch_encoded cm s i hrun halign fetch wf =
+    let eq0 : eqb (s.pc % 4) 0 ≡ true = rw halign refl in
+    rw (hrun, eq0, fetch, decode-encode i wf) refl
+
+pub steps_zero : (cm : CodeMem) (s : CpuState) → steps 0 cm s ≡ s
+unfolding steps
+steps_zero cm s = refl
+
+pub steps_one : (cm : CodeMem) (s : CpuState) → steps 1 cm s ≡ step_fetch cm s
+unfolding steps
+steps_one cm s = refl
+
+pub steps_add :
+    (m n : ℕ) (cm : CodeMem) (s : CpuState) → steps (m + n) cm s ≡ steps n cm (steps m cm s)
+unfolding steps
+steps_add zero n cm s = ap (λ k. steps k cm s) (zero-add n)
+steps_add (suc m) n cm s = ap (λ k. steps k cm s) (suc-add m n) ∙ steps_add m n cm (step_fetch cm s)

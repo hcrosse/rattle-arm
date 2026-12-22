@@ -1,0 +1,395 @@
+-- Formal AArch64 instruction AST, exact ARMv8-A 32-bit binary encoder (`encode`),
+-- exact bit-level decoder (`decode`), and machine-checked roundtrip theorem (`decode-encode`).
+
+from Prim.Native.Nat use bit_or, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from arm64.Bits use bits_slice, pack_or_eq_add
+from arm64.State use
+    Cond, Reg, XZR, cond_decode, cond_decode-cond_encode, cond_encode, cond_encode_lt, is_reg
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, map, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- Core AArch64 64-bit instruction AST
+
+pub data Instr : Type 0 where
+  MovZ : (rd : Reg) (imm16 hw : ℕ) → Instr
+  MovK : (rd : Reg) (imm16 hw : ℕ) → Instr
+  AddReg : (rd rn rm : Reg) → Instr
+  SubReg : (rd rn rm : Reg) → Instr
+  SubsReg : (rd rn rm : Reg) → Instr
+  AddImm : (rd rn : Reg) (imm12 : ℕ) → Instr
+  SubImm : (rd rn : Reg) (imm12 : ℕ) → Instr
+  Mul : (rd rn rm : Reg) → Instr
+  UDiv : (rd rn rm : Reg) → Instr
+  AndReg : (rd rn rm : Reg) → Instr
+  OrrReg : (rd rn rm : Reg) → Instr
+  EorReg : (rd rn rm : Reg) → Instr
+  CSel : (rd rn rm : Reg) (c : Cond) → Instr
+  LdrOff : (rt rn : Reg) (imm12 : ℕ) → Instr
+  StrOff : (rt rn : Reg) (imm12 : ℕ) → Instr
+  B : (off26 : ℕ) → Instr
+  BCond : (c : Cond) (off19 : ℕ) → Instr
+  Ret : Instr
+  Svc : (imm16 : ℕ) → Instr
+  Nop : Instr
+
+-- Standard AArch64 architectural alias: `CMP Xn, Xm` ≡ `SUBS XZR, Xn, Xm`.
+abbrev pub CmpReg : (rn rm : Reg) → Instr
+CmpReg rn rm = SubsReg XZR rn rm
+
+-- Standard AArch64 architectural alias: `MOV Xd, Xm` ≡ `ORR Xd, XZR, Xm`.
+abbrev pub MovReg : (rd rm : Reg) → Instr
+MovReg rd rm = OrrReg rd XZR rm
+
+-- ---- Well-formedness predicate (architectural field bit-widths)
+
+abbrev pub WellFormed : Instr → Type 0
+WellFormed (MovZ rd imm16 hw) = is_reg rd × (imm16 < 2 ^ 16) × (hw < 4)
+WellFormed (MovK rd imm16 hw) = is_reg rd × (imm16 < 2 ^ 16) × (hw < 4)
+WellFormed (AddReg rd rn rm) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (SubReg rd rn rm) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (SubsReg rd rn rm) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (AddImm rd rn imm12) = is_reg rd × is_reg rn × (imm12 < 2 ^ 12)
+WellFormed (SubImm rd rn imm12) = is_reg rd × is_reg rn × (imm12 < 2 ^ 12)
+WellFormed (Mul rd rn rm) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (UDiv rd rn rm) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (AndReg rd rn rm) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (OrrReg rd rn rm) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (EorReg rd rn rm) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (CSel rd rn rm _) = is_reg rd × is_reg rn × is_reg rm
+WellFormed (LdrOff rt rn imm12) = is_reg rt × is_reg rn × (imm12 < 2 ^ 12)
+WellFormed (StrOff rt rn imm12) = is_reg rt × is_reg rn × (imm12 < 2 ^ 12)
+WellFormed (B off26) = off26 < 2 ^ 26
+WellFormed (BCond _ off19) = off19 < 2 ^ 19
+WellFormed Ret = Unit
+WellFormed (Svc imm16) = imm16 < 2 ^ 16
+WellFormed Nop = Unit
+
+-- ---- Exact ARMv8-A 32-bit binary encoder
+
+abbrev pub encode : Instr → ℕ
+encode (MovZ rd imm16 hw) = bit_or 0xD2800000 (bit_or (hw * 2 ^ 21) (bit_or (imm16 * 2 ^ 5) rd))
+encode (MovK rd imm16 hw) = bit_or 0xF2800000 (bit_or (hw * 2 ^ 21) (bit_or (imm16 * 2 ^ 5) rd))
+encode (AddReg rd rn rm) = bit_or 0x8B000000 (bit_or (rm * 2 ^ 16) (bit_or (rn * 2 ^ 5) rd))
+encode (SubReg rd rn rm) = bit_or 0xCB000000 (bit_or (rm * 2 ^ 16) (bit_or (rn * 2 ^ 5) rd))
+encode (SubsReg rd rn rm) = bit_or 0xEB000000 (bit_or (rm * 2 ^ 16) (bit_or (rn * 2 ^ 5) rd))
+encode (AddImm rd rn imm12) = bit_or 0x91000000 (bit_or (imm12 * 2 ^ 10) (bit_or (rn * 2 ^ 5) rd))
+encode (SubImm rd rn imm12) = bit_or 0xD1000000 (bit_or (imm12 * 2 ^ 10) (bit_or (rn * 2 ^ 5) rd))
+encode (Mul rd rn rm) =
+    bit_or 0x9B000000 (bit_or (rm * 2 ^ 16) (bit_or 0x7C00 (bit_or (rn * 2 ^ 5) rd)))
+encode (UDiv rd rn rm) =
+    bit_or 0x9AC00000 (bit_or (rm * 2 ^ 16) (bit_or 0x800 (bit_or (rn * 2 ^ 5) rd)))
+encode (AndReg rd rn rm) = bit_or 0x8A000000 (bit_or (rm * 2 ^ 16) (bit_or (rn * 2 ^ 5) rd))
+encode (OrrReg rd rn rm) = bit_or 0xAA000000 (bit_or (rm * 2 ^ 16) (bit_or (rn * 2 ^ 5) rd))
+encode (EorReg rd rn rm) = bit_or 0xCA000000 (bit_or (rm * 2 ^ 16) (bit_or (rn * 2 ^ 5) rd))
+encode (CSel rd rn rm c) =
+    bit_or 0x9A800000
+      (bit_or (rm * 2 ^ 16) (bit_or (cond_encode c * 2 ^ 12) (bit_or (rn * 2 ^ 5) rd)))
+encode (LdrOff rt rn imm12) = bit_or 0xF9400000 (bit_or (imm12 * 2 ^ 10) (bit_or (rn * 2 ^ 5) rt))
+encode (StrOff rt rn imm12) = bit_or 0xF9000000 (bit_or (imm12 * 2 ^ 10) (bit_or (rn * 2 ^ 5) rt))
+encode (B off26) = bit_or 0x14000000 off26
+encode (BCond c off19) = bit_or 0x54000000 (bit_or (off19 * 2 ^ 5) (cond_encode c))
+encode Ret = 0xD65F03C0
+encode (Svc imm16) = bit_or 0xD4000000 (bit_or (imm16 * 2 ^ 5) 1)
+encode Nop = 0xD503201F
+
+-- ---- Exact ARMv8-A 32-bit bit-level decoder
+
+abbrev pub decode : ℕ → Option Instr
+decode w =
+    cond (ltb w (2 ^ 32))
+      (cond (eqb w 0xD503201F) (some Nop) (
+        cond (eqb w 0xD65F03C0) (some Ret) (
+          cond (eqb (bits_slice w 26 6) 0x05) (some (B (bits_slice w 0 26))) (
+            cond (eqb (bits_slice w 24 8) 0x54 && eqb (bits_slice w 4 1) 0)
+              (map (λ c. BCond c (bits_slice w 5 19)) (cond_decode (bits_slice w 0 4)))
+              (cond (eqb (bits_slice w 23 9) 0x1A5)
+                (some (MovZ (bits_slice w 0 5) (bits_slice w 5 16) (bits_slice w 21 2)))
+                (cond (eqb (bits_slice w 23 9) 0x1E5)
+                  (some (MovK (bits_slice w 0 5) (bits_slice w 5 16) (bits_slice w 21 2)))
+                  (cond (eqb (bits_slice w 22 10) 0x244)
+                    (some (AddImm (bits_slice w 0 5) (bits_slice w 5 5) (bits_slice w 10 12)))
+                    (cond (eqb (bits_slice w 22 10) 0x344)
+                      (some (SubImm (bits_slice w 0 5) (bits_slice w 5 5) (bits_slice w 10 12)))
+                      (cond (eqb (bits_slice w 22 10) 0x3E4)
+                        (some (StrOff (bits_slice w 0 5) (bits_slice w 5 5) (bits_slice w 10 12)))
+                        (cond (eqb (bits_slice w 22 10) 0x3E5)
+                          (some (LdrOff (bits_slice w 0 5) (bits_slice w 5 5) (bits_slice w 10 12)))
+                          (cond (eqb (bits_slice w 21 11) 0x458 && eqb (bits_slice w 10 6) 0)
+                            (some
+                              (AddReg (bits_slice w 0 5) (bits_slice w 5 5) (bits_slice w 16 5)))
+                            (cond (eqb (bits_slice w 21 11) 0x658 && eqb (bits_slice w 10 6) 0)
+                              (some
+                                (SubReg (bits_slice w 0 5) (bits_slice w 5 5) (bits_slice w 16 5)))
+                              (cond (eqb (bits_slice w 21 11) 0x758 && eqb (bits_slice w 10 6) 0)
+                                (some (
+                                  SubsReg (bits_slice w 0 5) (bits_slice w 5 5)
+                                    (bits_slice w 16 5)))
+                                (cond (eqb (bits_slice w 21 11) 0x450 && eqb (bits_slice w 10 6) 0)
+                                  (some (
+                                    AndReg (bits_slice w 0 5) (bits_slice w 5 5)
+                                      (bits_slice w 16 5)))
+                                  (cond
+                                    (eqb (bits_slice w 21 11) 0x550 && eqb (bits_slice w 10 6) 0)
+                                    (some (
+                                      OrrReg (bits_slice w 0 5) (bits_slice w 5 5)
+                                        (bits_slice w 16 5)))
+                                    (cond
+                                      (eqb (bits_slice w 21 11) 0x650 && eqb (bits_slice w 10 6) 0)
+                                      (some (
+                                        EorReg (bits_slice w 0 5) (bits_slice w 5 5)
+                                          (bits_slice w 16 5)))
+                                      (cond
+                                        (eqb (bits_slice w 21 11) 0x4D8
+                                          && eqb (bits_slice w 10 6) 31)
+                                        (some (
+                                          Mul (bits_slice w 0 5) (bits_slice w 5 5)
+                                            (bits_slice w 16 5)))
+                                        (cond
+                                          (eqb (bits_slice w 21 11) 0x4D6
+                                            && eqb (bits_slice w 10 6) 2)
+                                          (some (
+                                            UDiv (bits_slice w 0 5) (bits_slice w 5 5)
+                                              (bits_slice w 16 5)))
+                                          (cond
+                                            (eqb (bits_slice w 21 11) 0x4D4
+                                              && eqb (bits_slice w 10 2) 0)
+                                            (map
+                                              (λ c.
+                                                CSel (bits_slice w 0 5) (bits_slice w 5 5)
+                                                  (bits_slice w 16 5) c)
+                                              (cond_decode (bits_slice w 12 4)))
+                                            (cond
+                                              (eqb (bits_slice w 21 11) 0x6A0
+                                                && eqb (bits_slice w 0 5) 1)
+                                              (some (Svc (bits_slice w 5 16)))
+                                              none))))))))))))))))))))
+      none
+
+-- ---- Bit-packing linearization lemmas (convert disjoint `bit_or` to exact arithmetic sum)
+
+or_lin2 : (k1 k2 op a b : ℕ)
+    → b < 2 ^ k2
+    → a * 2 ^ k2 + b < 2 ^ k1
+    → bit_or (op * 2 ^ k1) (bit_or (a * 2 ^ k2) b) ≡ op * 2 ^ k1 + a * 2 ^ k2 + b
+or_lin2 k1 k2 op a b hb hab =
+    ap (bit_or (op * 2 ^ k1)) (pack_or_eq_add k2 a b hb)
+    ∙ pack_or_eq_add k1 op (a * 2 ^ k2 + b) hab
+    ∙ omega
+
+or_lin3 : (k1 k2 k3 op a b c : ℕ)
+    → c < 2 ^ k3
+    → b * 2 ^ k3 + c < 2 ^ k2
+    → a * 2 ^ k2 + b * 2 ^ k3 + c < 2 ^ k1
+    → bit_or (op * 2 ^ k1) (bit_or (a * 2 ^ k2) (bit_or (b * 2 ^ k3) c))
+      ≡ op * 2 ^ k1 + a * 2 ^ k2 + b * 2 ^ k3 + c
+or_lin3 k1 k2 k3 op a b c hc hbc habc =
+    ap (bit_or (op * 2 ^ k1)) (or_lin2 k2 k3 a b c hc hbc)
+    ∙ pack_or_eq_add k1 op (a * 2 ^ k2 + b * 2 ^ k3 + c) habc
+    ∙ omega
+
+or_lin4 : (k1 k2 k3 k4 op a b c d : ℕ)
+    → d < 2 ^ k4
+    → c * 2 ^ k4 + d < 2 ^ k3
+    → b * 2 ^ k3 + c * 2 ^ k4 + d < 2 ^ k2
+    → a * 2 ^ k2 + b * 2 ^ k3 + c * 2 ^ k4 + d < 2 ^ k1
+    → bit_or (op * 2 ^ k1) (bit_or (a * 2 ^ k2) (bit_or (b * 2 ^ k3) (bit_or (c * 2 ^ k4) d)))
+      ≡ op * 2 ^ k1 + a * 2 ^ k2 + b * 2 ^ k3 + c * 2 ^ k4 + d
+or_lin4 k1 k2 k3 k4 op a b c d hd hcd hbcd habcd =
+    ap (bit_or (op * 2 ^ k1)) (or_lin3 k2 k3 k4 a b c d hd hcd hbcd)
+    ∙ pack_or_eq_add k1 op (a * 2 ^ k2 + b * 2 ^ k3 + c * 2 ^ k4 + d) habcd
+    ∙ omega
+
+-- ---- Linearized encoding form for every well-formed instruction
+
+encode_movz_lin : (rd imm16 hw : ℕ)
+    → WellFormed (MovZ rd imm16 hw)
+    → encode (MovZ rd imm16 hw) ≡ 0xD2800000 + hw * 2 ^ 21 + imm16 * 2 ^ 5 + rd
+encode_movz_lin rd imm16 hw (hrd, himm, hhw) = or_lin3 23 21 5 0x1A5 hw imm16 rd omega omega omega
+
+encode_movk_lin : (rd imm16 hw : ℕ)
+    → WellFormed (MovK rd imm16 hw)
+    → encode (MovK rd imm16 hw) ≡ 0xF2800000 + hw * 2 ^ 21 + imm16 * 2 ^ 5 + rd
+encode_movk_lin rd imm16 hw (hrd, himm, hhw) = or_lin3 23 21 5 0x1E5 hw imm16 rd omega omega omega
+
+encode_add_reg_lin : (rd rn rm : ℕ)
+    → WellFormed (AddReg rd rn rm)
+    → encode (AddReg rd rn rm) ≡ 0x8B000000 + rm * 2 ^ 16 + rn * 2 ^ 5 + rd
+encode_add_reg_lin rd rn rm (hrd, hrn, hrm) = or_lin3 21 16 5 0x458 rm rn rd omega omega omega
+
+encode_sub_reg_lin : (rd rn rm : ℕ)
+    → WellFormed (SubReg rd rn rm)
+    → encode (SubReg rd rn rm) ≡ 0xCB000000 + rm * 2 ^ 16 + rn * 2 ^ 5 + rd
+encode_sub_reg_lin rd rn rm (hrd, hrn, hrm) = or_lin3 21 16 5 0x658 rm rn rd omega omega omega
+
+encode_subs_reg_lin : (rd rn rm : ℕ)
+    → WellFormed (SubsReg rd rn rm)
+    → encode (SubsReg rd rn rm) ≡ 0xEB000000 + rm * 2 ^ 16 + rn * 2 ^ 5 + rd
+encode_subs_reg_lin rd rn rm (hrd, hrn, hrm) = or_lin3 21 16 5 0x758 rm rn rd omega omega omega
+
+encode_add_imm_lin : (rd rn imm12 : ℕ)
+    → WellFormed (AddImm rd rn imm12)
+    → encode (AddImm rd rn imm12) ≡ 0x91000000 + imm12 * 2 ^ 10 + rn * 2 ^ 5 + rd
+encode_add_imm_lin rd rn imm12 (hrd, hrn, himm) =
+    or_lin3 22 10 5 0x244 imm12 rn rd omega omega omega
+
+encode_sub_imm_lin : (rd rn imm12 : ℕ)
+    → WellFormed (SubImm rd rn imm12)
+    → encode (SubImm rd rn imm12) ≡ 0xD1000000 + imm12 * 2 ^ 10 + rn * 2 ^ 5 + rd
+encode_sub_imm_lin rd rn imm12 (hrd, hrn, himm) =
+    or_lin3 22 10 5 0x344 imm12 rn rd omega omega omega
+
+encode_mul_lin : (rd rn rm : ℕ)
+    → WellFormed (Mul rd rn rm)
+    → encode (Mul rd rn rm) ≡ 0x9B000000 + rm * 2 ^ 16 + 31 * 2 ^ 10 + rn * 2 ^ 5 + rd
+encode_mul_lin rd rn rm (hrd, hrn, hrm) =
+    or_lin4 21 16 10 5 0x4D8 rm 31 rn rd omega omega omega omega
+
+encode_udiv_lin : (rd rn rm : ℕ)
+    → WellFormed (UDiv rd rn rm)
+    → encode (UDiv rd rn rm) ≡ 0x9AC00000 + rm * 2 ^ 16 + 2 * 2 ^ 10 + rn * 2 ^ 5 + rd
+encode_udiv_lin rd rn rm (hrd, hrn, hrm) =
+    or_lin4 21 16 10 5 0x4D6 rm 2 rn rd omega omega omega omega
+
+encode_and_reg_lin : (rd rn rm : ℕ)
+    → WellFormed (AndReg rd rn rm)
+    → encode (AndReg rd rn rm) ≡ 0x8A000000 + rm * 2 ^ 16 + rn * 2 ^ 5 + rd
+encode_and_reg_lin rd rn rm (hrd, hrn, hrm) = or_lin3 21 16 5 0x450 rm rn rd omega omega omega
+
+encode_orr_reg_lin : (rd rn rm : ℕ)
+    → WellFormed (OrrReg rd rn rm)
+    → encode (OrrReg rd rn rm) ≡ 0xAA000000 + rm * 2 ^ 16 + rn * 2 ^ 5 + rd
+encode_orr_reg_lin rd rn rm (hrd, hrn, hrm) = or_lin3 21 16 5 0x550 rm rn rd omega omega omega
+
+encode_eor_reg_lin : (rd rn rm : ℕ)
+    → WellFormed (EorReg rd rn rm)
+    → encode (EorReg rd rn rm) ≡ 0xCA000000 + rm * 2 ^ 16 + rn * 2 ^ 5 + rd
+encode_eor_reg_lin rd rn rm (hrd, hrn, hrm) = or_lin3 21 16 5 0x650 rm rn rd omega omega omega
+
+encode_csel_lin : (rd rn rm : ℕ) (c : Cond)
+    → WellFormed (CSel rd rn rm c)
+    → encode (CSel rd rn rm c) ≡ 0x9A800000 + rm * 2 ^ 16 + cond_encode c * 2 ^ 12 + rn * 2 ^ 5 + rd
+encode_csel_lin rd rn rm c (hrd, hrn, hrm) =
+    let hc = cond_encode_lt c in
+    or_lin4 21 16 12 5 0x4D4 rm (cond_encode c) rn rd omega omega omega omega
+
+encode_ldr_off_lin : (rt rn imm12 : ℕ)
+    → WellFormed (LdrOff rt rn imm12)
+    → encode (LdrOff rt rn imm12) ≡ 0xF9400000 + imm12 * 2 ^ 10 + rn * 2 ^ 5 + rt
+encode_ldr_off_lin rt rn imm12 (hrt, hrn, himm) =
+    or_lin3 22 10 5 0x3E5 imm12 rn rt omega omega omega
+
+encode_str_off_lin : (rt rn imm12 : ℕ)
+    → WellFormed (StrOff rt rn imm12)
+    → encode (StrOff rt rn imm12) ≡ 0xF9000000 + imm12 * 2 ^ 10 + rn * 2 ^ 5 + rt
+encode_str_off_lin rt rn imm12 (hrt, hrn, himm) =
+    or_lin3 22 10 5 0x3E4 imm12 rn rt omega omega omega
+
+encode_b_lin : (off26 : ℕ) → WellFormed (B off26) → encode (B off26) ≡ 0x14000000 + off26
+encode_b_lin off26 hoff = pack_or_eq_add 26 0x05 off26 omega
+
+encode_b_cond_lin : (c : Cond) (off19 : ℕ)
+    → WellFormed (BCond c off19)
+    → encode (BCond c off19) ≡ 0x54000000 + off19 * 2 ^ 5 + cond_encode c
+encode_b_cond_lin c off19 hoff =
+    let hc = cond_encode_lt c in or_lin2 24 5 0x54 off19 (cond_encode c) omega omega
+
+encode_svc_lin :
+    (imm16 : ℕ) → WellFormed (Svc imm16) → encode (Svc imm16) ≡ 0xD4000000 + imm16 * 2 ^ 5 + 1
+encode_svc_lin imm16 himm = or_lin2 21 5 0x6A0 imm16 1 omega omega
+
+-- ---- Theorem 1: Exact ARMv8-A bit-level roundtrip `decode (encode i) ≡ some i`
+
+pub decode-encode : (i : Instr) → WellFormed i → decode (encode i) ≡ some i
+decode-encode (MovZ rd imm16 hw) wf = let lin = encode_movz_lin rd imm16 hw wf in rw lin grind_qf
+decode-encode (MovK rd imm16 hw) wf = let lin = encode_movk_lin rd imm16 hw wf in rw lin grind_qf
+decode-encode (AddReg rd rn rm) wf = let lin = encode_add_reg_lin rd rn rm wf in rw lin grind_qf
+decode-encode (SubReg rd rn rm) wf = let lin = encode_sub_reg_lin rd rn rm wf in rw lin grind_qf
+decode-encode (SubsReg rd rn rm) wf = let lin = encode_subs_reg_lin rd rn rm wf in rw lin grind_qf
+decode-encode (AddImm rd rn imm12) wf =
+    let lin = encode_add_imm_lin rd rn imm12 wf in rw lin grind_qf
+decode-encode (SubImm rd rn imm12) wf =
+    let lin = encode_sub_imm_lin rd rn imm12 wf in rw lin grind_qf
+decode-encode (Mul rd rn rm) wf = let lin = encode_mul_lin rd rn rm wf in rw lin grind_qf
+decode-encode (UDiv rd rn rm) wf = let lin = encode_udiv_lin rd rn rm wf in rw lin grind_qf
+decode-encode (AndReg rd rn rm) wf = let lin = encode_and_reg_lin rd rn rm wf in rw lin grind_qf
+decode-encode (OrrReg rd rn rm) wf = let lin = encode_orr_reg_lin rd rn rm wf in rw lin grind_qf
+decode-encode (EorReg rd rn rm) wf = let lin = encode_eor_reg_lin rd rn rm wf in rw lin grind_qf
+decode-encode (CSel rd rn rm c) wf =
+    let hc = cond_encode_lt c in
+    let lin = encode_csel_lin rd rn rm c wf in
+    let w = 0x9A800000 + rm * 2 ^ 16 + cond_encode c * 2 ^ 12 + rn * 2 ^ 5 + rd in
+    let ec : bits_slice w 12 4 ≡ cond_encode c = omega in
+    let erd : bits_slice w 0 5 ≡ rd = omega in
+    let ern : bits_slice w 5 5 ≡ rn = omega in
+    let erm : bits_slice w 16 5 ≡ rm = omega in
+    rw lin
+      let step1 : decode w
+            ≡ map (λ x. CSel (bits_slice w 0 5) (bits_slice w 5 5) (bits_slice w 16 5) x)
+                (cond_decode (bits_slice w 12 4)) =
+          grind_qf in
+        step1 ∙ rw (ec, cond_decode-cond_encode c, erd, ern, erm) refl
+decode-encode (LdrOff rt rn imm12) wf =
+    let lin = encode_ldr_off_lin rt rn imm12 wf in rw lin grind_qf
+decode-encode (StrOff rt rn imm12) wf =
+    let lin = encode_str_off_lin rt rn imm12 wf in rw lin grind_qf
+decode-encode (B off26) wf = let lin = encode_b_lin off26 wf in rw lin grind_qf
+decode-encode (BCond c off19) wf =
+    let hc = cond_encode_lt c in
+    let lin = encode_b_cond_lin c off19 wf in
+    let w = 0x54000000 + off19 * 2 ^ 5 + cond_encode c in
+    let ec : bits_slice w 0 4 ≡ cond_encode c = omega in
+    let eoff : bits_slice w 5 19 ≡ off19 = omega in
+    rw lin
+      let step1 : decode w
+            ≡ map (λ x. BCond x (bits_slice w 5 19)) (cond_decode (bits_slice w 0 4)) =
+          grind_qf in
+        step1 ∙ rw (ec, cond_decode-cond_encode c, eoff) refl
+decode-encode Ret _ = refl
+decode-encode (Svc imm16) wf = let lin = encode_svc_lin imm16 wf in rw lin grind_qf
+decode-encode Nop _ = refl
+
+-- ---- Theorem 2: Every well-formed instruction encodes to a valid 32-bit word (< 2^32)
+
+lt_of_decode_some : (w : ℕ) (i : Instr) → decode w ≡ some i → w < 2 ^ 32
+lt_of_decode_some w i h = go (ltb w (2 ^ 32)) refl h
+  where
+    go : (b : Bool) → ltb w (2 ^ 32) ≡ b → decode w ≡ some i → w < 2 ^ 32
+    go true hb _ = grind_qf
+    go false hb heq = let bad : none ≡ some i = rw hb at heq in absurd cc
+
+pub encode_lt : (i : Instr) → WellFormed i → encode i < 2 ^ 32
+encode_lt i wf = lt_of_decode_some (encode i) i (decode-encode i wf)
+
+-- ---- Concrete ARMv8-A encoding spot-check theorems (checked by refl!)
+
+pub enc_add_x0_x1_x2 : encode (AddReg 0 1 2) ≡ 0x8B020020
+enc_add_x0_x1_x2 = refl
+
+pub enc_movz_x0_42 : encode (MovZ 0 42 0) ≡ 0xD2800540
+enc_movz_x0_42 = refl
+
+pub enc_ldr_x0_fp_0 : encode (LdrOff 0 29 0) ≡ 0xF94003A0
+enc_ldr_x0_fp_0 = refl
+
+pub enc_str_x0_fp_0 : encode (StrOff 0 29 0) ≡ 0xF90003A0
+enc_str_x0_fp_0 = refl
+
+pub enc_svc_0 : encode (Svc 0) ≡ 0xD4000001
+enc_svc_0 = refl
+
+pub enc_ret : encode Ret ≡ 0xD65F03C0
+enc_ret = refl
+
+pub enc_nop : encode Nop ≡ 0xD503201F
+enc_nop = refl
+
+pub enc_mul_x0_x1_x0 : encode (Mul 0 1 0) ≡ 0x9B007C20
+enc_mul_x0_x1_x0 = refl
+
+pub enc_mov_x2_x0 : encode (MovReg 2 0) ≡ 0xAA0003E2
+enc_mov_x2_x0 = refl
+
+pub enc_cmp_x0_xzr : encode (CmpReg 0 XZR) ≡ 0xEB1F001F
+enc_cmp_x0_xzr = refl

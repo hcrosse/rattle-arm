@@ -1,0 +1,82 @@
+// Showcase Rattle program exercising structs, enums, match, recursion,
+// floating point, pointers, and OS syscalls (portable across macOS & Linux ARM64).
+
+pub enum Shape {
+    Circle(i64),
+    Rect(i64, i64),
+}
+
+pub struct Buf32 {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+pub fn area_x100(s: Shape) -> i64 {
+    match s {
+        Shape::Circle(r) => 314 * r * r,
+        Shape::Rect(w, h) => 100 * w * h,
+    }
+}
+
+pub fn factorial(n: u64) -> u64 {
+    if n <= 1 {
+        1
+    } else {
+        n * factorial(n - 1)
+    }
+}
+
+pub fn dot_f64(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    ax * bx + ay * by
+}
+
+pub fn write_u64_dec(mut v: u64) {
+    let mut buf = Buf32 { a: 0, b: 0, c: 0, d: 0 };
+    let base = (&mut buf as *mut Buf32) as *mut u8;
+    let base_addr = core::addr(base as *const u8);
+    let mut len: usize = 0;
+    if v == 0 {
+        unsafe { core::store(base, 48 as u8); }
+        len = 1;
+    } else {
+        while v > 0 {
+            let digit = (v % 10) as u8;
+            let p = core::with_addr(base as *const u8, base_addr + len);
+            unsafe { core::store(p, 48 + digit); }
+            v = v / 10;
+            len = len + 1;
+        }
+        let mut l: usize = 0;
+        let mut r: usize = len - 1;
+        while l < r {
+            let pl = core::with_addr(base as *const u8, base_addr + l);
+            let pr = core::with_addr(base as *const u8, base_addr + r);
+            let tmp = unsafe { core::load(pl as *const u8) };
+            let vr = unsafe { core::load(pr as *const u8) };
+            unsafe {
+                core::store(pl, vr);
+                core::store(pr, tmp);
+            }
+            l = l + 1;
+            r = r - 1;
+        }
+    }
+    let pend = core::with_addr(base as *const u8, base_addr + len);
+    unsafe { core::store(pend, 10 as u8); }
+    len = len + 1;
+    unsafe {
+        let _ = core::sys_write(1, base as *const u8, len);
+    }
+}
+
+pub fn main() -> i32 {
+    let f = factorial(10); // 3628800
+    write_u64_dec(f);
+    let a1 = area_x100(Shape::Circle(5)); // 7850
+    let a2 = area_x100(Shape::Rect(6, 7)); // 4200
+    let d = dot_f64(3.0, 4.0, 5.0, 6.0) as i64; // 39
+    write_u64_dec((a1 + a2 + d) as u64); // 12089
+    0
+}

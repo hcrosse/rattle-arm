@@ -1,0 +1,10 @@
+[package]
+name = "rattle-arm-codegen"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rattle-arm-isa = { path = "../rattle-arm-isa" }
+rattle-arm-bin = { path = "../rattle-arm-bin" }
+rattle-arm-mir = { path = "../rattle-arm-mir" }

@@ -1,0 +1,357 @@
+-- Structured expression/statement IR (modeled after Rattle's MIR/bootstrap `Words`/`Commands`),
+-- source operational semantics (`eval_expr`, `eval_stmt`, `eval_prog`), and AArch64 machine-code
+-- compiler (`compile_expr`, `compile_stmt`, `compile_prog`).
+--
+-- Scope & environment assumptions:
+-- - `arm64-model` proves refinement for this modeled structured AnTT IR compiler, not the
+--   separate Rust MIR backend.
+-- - `s_write` models a successful complete Linux `write` syscall on a buffer within `[0, 2^64)`
+--   disjoint from the compiler's stack frame (or of length 0).
+-- - `s_exit` records the Linux 8-bit exit status (`code % 256`) in `status` and `ev_exit`,
+--   while retaining the raw 64-bit exit argument in `exit_val` (matching CPU register `X0`).
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from arm64.Bits use
+    add64, add64_lt, and64, and64_lt, eor64, eor64_lt, mul64, mul64_lt, orr64, orr64_lt, sub64,
+    sub64_lt, u64, u64_lt, udiv64, udiv64_lt
+from arm64.Instr use
+    AddReg, AndReg, B, BCond, CSel, CmpReg, EorReg, Instr, LdrOff, MovK, MovReg, MovZ, Mul, OrrReg,
+    StrOff, SubReg, Svc, UDiv, encode
+from arm64.Semantics use sys_exit_group, sys_write
+from arm64.State use
+    Eq, Event, FP, Memory, Ne, Reg, RunStatus, X0, X1, X2, X3, X8, XZR, empty_mem, ev_exit,
+    ev_write, exited, faulted, read_bytes, running
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+-- ---- Source IR AST
+
+pub data BinOp : Type 0 where
+  op_add op_sub op_mul op_udiv op_and op_or op_xor : BinOp
+
+pub data Expr : Type 0 where
+  e_const : ℕ → Expr
+  e_local : (slot : ℕ) → Expr
+  e_binop : BinOp → Expr → Expr → Expr
+  e_if_eq : (a b t f : Expr) → Expr
+
+pub data Stmt : Type 0 where
+  s_skip : Stmt
+  s_seq : Stmt → Stmt → Stmt
+  s_assign : (slot : ℕ) → Expr → Stmt
+  s_if_zero : Expr → Stmt → Stmt → Stmt
+  s_write : (fd buf len : Expr) → Stmt
+  s_exit : Expr → Stmt
+
+pub record Prog : Type 0 where
+  pub num_locals : ℕ
+  pub body : Stmt
+  pub result : Expr
+
+-- ---- Source operational semantics
+
+abbrev pub eval_binop : BinOp → ℕ → ℕ → ℕ
+eval_binop op_add a b = add64 a b
+eval_binop op_sub a b = sub64 a b
+eval_binop op_mul a b = mul64 a b
+eval_binop op_udiv a b = udiv64 a b
+eval_binop op_and a b = and64 a b
+eval_binop op_or a b = orr64 a b
+eval_binop op_xor a b = eor64 a b
+
+abbrev pub eval_expr : (ℕ → ℕ) → Expr → ℕ
+eval_expr env (e_const n) = u64 n
+eval_expr env (e_local slot) = u64 (env slot)
+eval_expr env (e_binop op l r) = eval_binop op (eval_expr env l) (eval_expr env r)
+eval_expr env (e_if_eq a b t f) =
+    cond (eqb (eval_expr env a) (eval_expr env b)) (eval_expr env t) (eval_expr env f)
+
+pub eval_binop_lt : (op : BinOp) (a b : ℕ) → eval_binop op a b < 2 ^ 64
+eval_binop_lt op_add a b = add64_lt a b
+eval_binop_lt op_sub a b = sub64_lt a b
+eval_binop_lt op_mul a b = mul64_lt a b
+eval_binop_lt op_udiv a b = udiv64_lt a b
+eval_binop_lt op_and a b = and64_lt a b
+eval_binop_lt op_or a b = orr64_lt a b
+eval_binop_lt op_xor a b = eor64_lt a b
+
+pub eval_expr_lt : (env : ℕ → ℕ) (e : Expr) → eval_expr env e < 2 ^ 64
+eval_expr_lt env (e_const n) = u64_lt n
+eval_expr_lt env (e_local slot) = u64_lt (env slot)
+eval_expr_lt env (e_binop op l r) = eval_binop_lt op (eval_expr env l) (eval_expr env r)
+eval_expr_lt env (e_if_eq a b t f) =
+    go (eqb (eval_expr env a) (eval_expr env b)) (eval_expr_lt env t) (eval_expr_lt env f)
+  where
+    go : (c : Bool)
+        → eval_expr env t < 2 ^ 64
+        → eval_expr env f < 2 ^ 64
+        → cond c (eval_expr env t) (eval_expr env f) < 2 ^ 64
+    go true ht _ = ht
+    go false _ hf = hf
+
+pub record SrcState : Type 0 where
+  pub locals : ℕ → ℕ
+  pub mem : Memory
+  pub status : RunStatus
+  pub exit_val : ℕ
+  pub trace : List Event
+
+abbrev pub init_src : Memory → SrcState
+init_src m = record { locals = λ _. 0; mem = m; status = running; exit_val = 0; trace = [] }
+
+abbrev if_running : SrcState → SrcState → SrcState
+if_running st next = elim st.status [ running ↦ next | exited _ ↦ st | faulted ↦ st ]
+
+if_running_stopped : (st next : SrcState) → st.status ≢ running → if_running st next ≡ st
+if_running_stopped st next hne = go st.status refl
+  where
+    go : (r : RunStatus) → st.status ≡ r → if_running st next ≡ st
+    go running hr = absurd (hne hr)
+    go (exited _) hex = rw hex refl
+    go faulted hflt = rw hflt refl
+
+abbrev pub eval_stmt : Stmt → SrcState → SrcState
+eval_stmt s_skip st = st
+eval_stmt (s_seq s1 s2) st = eval_stmt s2 (eval_stmt s1 st)
+eval_stmt (s_assign slot e) st =
+    if_running st
+      (record st { locals = λ k. cond (eqb k slot) (u64 (eval_expr st.locals e)) (st.locals k) })
+eval_stmt (s_if_zero c t f) st =
+    if_running st (cond (eqb (eval_expr st.locals c) 0) (eval_stmt t st) (eval_stmt f st))
+eval_stmt (s_write fd_e buf_e len_e) st =
+    if_running st
+      let fd = eval_expr st.locals fd_e in
+        let buf = eval_expr st.locals buf_e in
+        let len = eval_expr st.locals len_e in
+        record st { trace = st.trace ++ [ ev_write fd (read_bytes st.mem buf len) ] }
+eval_stmt (s_exit e) st =
+    if_running st
+      let code = eval_expr st.locals e in
+        record st {
+          status = exited (code % 256);
+          exit_val = code;
+          trace = st.trace ++ [ ev_exit (code % 256) ];
+        }
+
+pub eval_stmt_stopped : (s : Stmt) (st : SrcState) → st.status ≢ running → eval_stmt s st ≡ st
+eval_stmt_stopped s_skip st _ = refl
+eval_stmt_stopped (s_seq s1 s2) st hne =
+    rw (eval_stmt_stopped s1 st hne) (eval_stmt_stopped s2 st hne)
+eval_stmt_stopped (s_assign _ _) st hne = if_running_stopped st _ hne
+eval_stmt_stopped (s_if_zero _ _ _) st hne = if_running_stopped st _ hne
+eval_stmt_stopped (s_write _ _ _) st hne = if_running_stopped st _ hne
+eval_stmt_stopped (s_exit _) st hne = if_running_stopped st _ hne
+
+-- Program semantics and compilation both lower directly to `s_seq p.body (s_exit p.result)`.
+abbrev pub prog_stmt : Prog → Stmt
+prog_stmt p = s_seq p.body (s_exit p.result)
+
+abbrev pub eval_prog : Prog → SrcState → SrcState
+eval_prog p st = eval_stmt (prog_stmt p) st
+
+pub eval_prog_exits : (p : Prog) (st : SrcState)
+    → st.status ≡ running
+    → (code : ℕ) × ((eval_prog p st).status ≡ exited code)
+eval_prog_exits p st hrun = finish (eval_stmt p.body st).status refl (no_fault p.body st λ hf. cc)
+  where
+    go_if : (s0 next : SrcState)
+        → s0.status ≢ faulted
+        → next.status ≢ faulted
+        → (if_running s0 next).status ≢ faulted
+    go_if s0 next hs0 hnext = elim_st s0.status refl
+      where
+        elim_st : (r : RunStatus) → s0.status ≡ r → (if_running s0 next).status ≢ faulted
+        elim_st running hr = rw hr hnext
+        elim_st (exited _) hex = rw hex λ hf. cc
+        elim_st faulted hf = absurd (hs0 hf)
+
+    no_fault : (s : Stmt) (s0 : SrcState) → s0.status ≢ faulted → (eval_stmt s s0).status ≢ faulted
+    no_fault s_skip s0 h = h
+    no_fault (s_seq s1 s2) s0 h = no_fault s2 (eval_stmt s1 s0) (no_fault s1 s0 h)
+    no_fault (s_assign _ _) s0 h = go_if s0 _ h h
+    no_fault (s_write _ _ _) s0 h = go_if s0 _ h h
+    no_fault (s_exit _) s0 h = go_if s0 _ h λ hf. cc
+    no_fault (s_if_zero c t f) s0 h =
+        go_if s0 _ h (go_cond (eqb (eval_expr s0.locals c) 0) (no_fault t s0 h) (no_fault f s0 h))
+      where
+        go_cond : (b : Bool)
+            → (eval_stmt t s0).status ≢ faulted
+            → (eval_stmt f s0).status ≢ faulted
+            → (cond b (eval_stmt t s0) (eval_stmt f s0)).status ≢ faulted
+        go_cond true ht _ = ht
+        go_cond false _ hf = hf
+
+    finish : (r : RunStatus)
+        → (eval_stmt p.body st).status ≡ r
+        → r ≢ faulted
+        → (code : ℕ) × ((eval_prog p st).status ≡ exited code)
+    finish running hrun1 _ = rw hrun1 (eval_expr (eval_stmt p.body st).locals p.result % 256, refl)
+    finish (exited c) hex1 _ = rw hex1 (c, refl)
+    finish faulted _ hnf = absurd (hnf refl)
+
+-- ---- Verified AArch64 Compiler (emitting exact 32-bit encoded ARMv8-A words)
+
+abbrev pub binop_instr : BinOp → Reg → Reg → Reg → Instr
+binop_instr op_add rd rn rm = AddReg rd rn rm
+binop_instr op_sub rd rn rm = SubReg rd rn rm
+binop_instr op_mul rd rn rm = Mul rd rn rm
+binop_instr op_udiv rd rn rm = UDiv rd rn rm
+binop_instr op_and rd rn rm = AndReg rd rn rm
+binop_instr op_or rd rn rm = OrrReg rd rn rm
+binop_instr op_xor rd rn rm = EorReg rd rn rm
+
+-- Materialize any 64-bit constant into `rd`: single `MOVZ` if `< 2^16`, else `MOVZ` + 3× `MOVK`.
+abbrev pub compile_const : Reg → ℕ → List ℕ
+compile_const rd n =
+    let v = u64 n in
+    cond (ltb v (2 ^ 16)) [ encode (MovZ rd v 0) ] [ encode (MovZ rd (v % 2 ^ 16) 0),
+        encode (MovK rd (v / 2 ^ 16 % 2 ^ 16) 1), encode (MovK rd (v / 2 ^ 32 % 2 ^ 16) 2),
+        encode (MovK rd (v / 2 ^ 48 % 2 ^ 16) 3) ]
+
+-- Compile expression into AArch64 machine words leaving its 64-bit value in `X0`,
+-- using stack frame `[FP, FP + 8 * locals_cap)` for locals and `[FP + 8 * (locals_cap + depth), ...)`
+-- for expression evaluation temporaries.
+abbrev pub compile_expr : (locals_cap depth : ℕ) → Expr → List ℕ
+compile_expr locals_cap depth (e_const n) = compile_const X0 n
+compile_expr locals_cap depth (e_local slot) = [ encode (LdrOff X0 FP slot) ]
+compile_expr locals_cap depth (e_binop op l r) =
+    compile_expr locals_cap depth l
+    ++ ([ encode (StrOff X0 FP (locals_cap + depth)) ]
+        ++ (compile_expr locals_cap (suc depth) r
+            ++ [ encode (LdrOff X1 FP (locals_cap + depth)), encode (binop_instr op X0 X1 X0) ]))
+compile_expr locals_cap depth (e_if_eq a b t f) =
+    compile_expr locals_cap depth a
+    ++ ([ encode (StrOff X0 FP (locals_cap + depth)) ]
+        ++ (compile_expr locals_cap (suc depth) b
+            ++ ([ encode (StrOff X0 FP (locals_cap + suc depth)) ]
+                ++ (compile_expr locals_cap (suc (suc depth)) t
+                    ++ ([ encode (StrOff X0 FP (locals_cap + suc (suc depth))) ]
+                        ++ (compile_expr locals_cap (suc (suc (suc depth))) f
+                            ++ [ encode (LdrOff X2 FP (locals_cap + depth)),
+                                encode (LdrOff X3 FP (locals_cap + suc depth)),
+                                encode (CmpReg X2 X3),
+                                encode (LdrOff X1 FP (locals_cap + suc (suc depth))),
+                                encode (CSel X0 X1 X0 Eq) ]))))))
+
+-- Compile statement into AArch64 machine words.
+abbrev pub compile_stmt : (locals_cap : ℕ) → Stmt → List ℕ
+compile_stmt locals_cap s_skip = []
+compile_stmt locals_cap (s_seq s1 s2) = compile_stmt locals_cap s1 ++ compile_stmt locals_cap s2
+compile_stmt locals_cap (s_assign slot e) =
+    compile_expr locals_cap 0 e ++ [ encode (StrOff X0 FP slot) ]
+compile_stmt locals_cap (s_if_zero c t f) =
+    let ct = compile_stmt locals_cap t in
+    let cf = compile_stmt locals_cap f in
+    compile_expr locals_cap 0 c
+    ++ ([ encode (CmpReg X0 XZR), encode (BCond Ne (length ct + 2)) ]
+        ++ (ct ++ ([ encode (B (length cf + 1)) ] ++ cf)))
+compile_stmt locals_cap (s_write fd_e buf_e len_e) =
+    compile_expr locals_cap 0 fd_e
+    ++ ([ encode (StrOff X0 FP locals_cap) ]
+        ++ (compile_expr locals_cap 1 buf_e
+            ++ ([ encode (StrOff X0 FP (locals_cap + 1)) ]
+                ++ (compile_expr locals_cap 2 len_e ++ [ encode (MovReg X2 X0),
+                    encode (LdrOff X1 FP (locals_cap + 1)), encode (LdrOff X0 FP locals_cap),
+                    encode (MovZ X8 sys_write 0), encode (Svc 0) ]))))
+compile_stmt locals_cap (s_exit e) =
+    compile_expr locals_cap 0 e ++ [ encode (MovZ X8 sys_exit_group 0), encode (Svc 0) ]
+
+-- Compile a full program: execute body, compute result into `X0`, invoke Linux `exit_group(X0)`.
+abbrev pub compile_prog : Prog → List ℕ
+compile_prog p = compile_stmt p.num_locals (prog_stmt p)
+
+-- ---- Well-formedness and frame-safety conditions
+
+abbrev pub ExprWF : (locals_cap frame_slots depth : ℕ) → Expr → Type 0
+ExprWF locals_cap frame_slots depth (e_const _) = Unit
+ExprWF locals_cap frame_slots depth (e_local slot) = slot < locals_cap
+ExprWF locals_cap frame_slots depth (e_binop _ l r) =
+    (locals_cap + depth < frame_slots)
+    × ExprWF locals_cap frame_slots depth l
+    × ExprWF locals_cap frame_slots (suc depth) r
+ExprWF locals_cap frame_slots depth (e_if_eq a b t f) =
+    (locals_cap + depth + 2 < frame_slots)
+    × ExprWF locals_cap frame_slots depth a
+    × ExprWF locals_cap frame_slots (suc depth) b
+    × ExprWF locals_cap frame_slots (suc (suc depth)) t
+    × ExprWF locals_cap frame_slots (suc (suc (suc depth))) f
+
+-- Unconditional static encodability: recurses into all subexpressions, branches, and tails
+-- regardless of whether they are dynamically reached, guaranteeing every emitted instruction
+-- fits within ARMv8-A immediate/offset bit-widths.
+abbrev pub StmtEncodable : (locals_cap frame_slots : ℕ) → Stmt → Type 0
+StmtEncodable locals_cap frame_slots s_skip = Unit
+StmtEncodable locals_cap frame_slots (s_seq s1 s2) =
+    StmtEncodable locals_cap frame_slots s1 × StmtEncodable locals_cap frame_slots s2
+StmtEncodable locals_cap frame_slots (s_assign slot e) =
+    (slot < locals_cap) × ExprWF locals_cap frame_slots 0 e
+StmtEncodable locals_cap frame_slots (s_if_zero c t f) =
+    ExprWF locals_cap frame_slots 0 c
+    × (length (compile_stmt locals_cap t) + 2 < 2 ^ 18)
+    × (length (compile_stmt locals_cap f) + 1 < 2 ^ 25)
+    × StmtEncodable locals_cap frame_slots t
+    × StmtEncodable locals_cap frame_slots f
+StmtEncodable locals_cap frame_slots (s_write fd_e buf_e len_e) =
+    (locals_cap + 1 < frame_slots)
+    × ExprWF locals_cap frame_slots 0 fd_e
+    × ExprWF locals_cap frame_slots 1 buf_e
+    × ExprWF locals_cap frame_slots 2 len_e
+StmtEncodable locals_cap frame_slots (s_exit e) = ExprWF locals_cap frame_slots 0 e
+
+abbrev pub StmtSafe : (fp locals_cap frame_slots : ℕ) → SrcState → Stmt → Type 0
+StmtSafe fp locals_cap frame_slots st s_skip = Unit
+StmtSafe fp locals_cap frame_slots st (s_seq s1 s2) =
+    StmtSafe fp locals_cap frame_slots st s1
+    × ((eval_stmt s1 st).status ≡ running → StmtSafe fp locals_cap frame_slots (eval_stmt s1 st) s2)
+StmtSafe fp locals_cap frame_slots st (s_assign slot e) =
+    (slot < locals_cap) × ExprWF locals_cap frame_slots 0 e
+StmtSafe fp locals_cap frame_slots st (s_if_zero c t f) =
+    ExprWF locals_cap frame_slots 0 c
+    × (length (compile_stmt locals_cap t) + 2 < 2 ^ 18)
+    × (length (compile_stmt locals_cap f) + 1 < 2 ^ 25)
+    × (eqb (eval_expr st.locals c) 0 ≡ true → StmtSafe fp locals_cap frame_slots st t)
+    × (eqb (eval_expr st.locals c) 0 ≡ false → StmtSafe fp locals_cap frame_slots st f)
+StmtSafe fp locals_cap frame_slots st (s_write fd_e buf_e len_e) =
+    (locals_cap + 1 < frame_slots)
+    × ExprWF locals_cap frame_slots 0 fd_e
+    × ExprWF locals_cap frame_slots 1 buf_e
+    × ExprWF locals_cap frame_slots 2 len_e
+    × (eval_expr st.locals buf_e + eval_expr st.locals len_e ≤ 2 ^ 64)
+    × ((eval_expr st.locals len_e ≡ 0)
+        ⊎ (eval_expr st.locals buf_e + eval_expr st.locals len_e ≤ fp)
+        ⊎ (fp + 8 * frame_slots ≤ eval_expr st.locals buf_e))
+StmtSafe fp locals_cap frame_slots st (s_exit e) = ExprWF locals_cap frame_slots 0 e
+
+abbrev pub ProgWF : (base fp frame_slots : ℕ) → SrcState → Prog → Type 0
+ProgWF base fp frame_slots st p =
+    (base % 4 ≡ 0)
+    × (p.num_locals ≤ frame_slots)
+    × (frame_slots ≤ 4096)
+    × (fp + 8 * frame_slots < 2 ^ 64)
+    × (base + 4 * length (compile_prog p) < 2 ^ 64)
+    × StmtEncodable p.num_locals frame_slots p.body
+    × StmtSafe fp p.num_locals frame_slots st p.body
+    × ExprWF p.num_locals frame_slots 0 p.result
+
+-- ---- Concrete example program (for `antt nf` inspection of emitted ARMv8-A machine words!)
+
+-- Computes: local0 = 20; local1 = local0 + 22; return local1 (= 42) via Linux exit_group(42).
+abbrev pub example_prog : Prog
+example_prog = record {
+  num_locals = 2;
+  body = s_seq (s_assign 0 (e_const 20)) (s_assign 1 (e_binop op_add (e_local 0) (e_const 22)));
+  result = e_local 1;
+}
+
+abbrev pub example_compiled_words : List ℕ
+example_compiled_words = compile_prog example_prog
+
+pub example_eval_result : (eval_prog example_prog (init_src empty_mem)).status ≡ exited 42
+example_eval_result = refl
+
+pub example_eval_val : (eval_prog example_prog (init_src empty_mem)).exit_val ≡ 42
+example_eval_val = refl

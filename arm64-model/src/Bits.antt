@@ -1,0 +1,219 @@
+-- 64-bit and 32-bit word arithmetic, masking, bit-field extraction/insertion,
+-- signed/unsigned conversions, and algebraic roundtrip lemmas for AArch64.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use
+    bit_and-le_left, bit_not, bit_or-lt-two-pow, bit_xor-lt-two-pow, digit_laws, eq_of_test_bit-eq,
+    mul-two-pow-bit_or, two-pow-lt-two-pow, two-pow-pos, zero-bit_or
+from native.Bool use eqb, leb
+from native.Nat use
+    add-mod-mod, div-le_self, mod-add-mod, mod-eq_of_lt, mod-lt, mod-mod, mod-mul-mod, mul-mod-mod
+from std.Bool use Bool, beq, cond, not, ◌&&◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ---- Word widths and masking
+
+abbrev pub mask : (w n : ℕ) → ℕ
+mask w n = n % 2 ^ w
+
+abbrev pub u32 : ℕ → ℕ
+u32 n = n % 2 ^ 32
+
+abbrev pub u64 : ℕ → ℕ
+u64 n = n % 2 ^ 64
+
+-- ---- 64-bit wrapping arithmetic and bitwise operations
+
+abbrev pub add64 : ℕ → ℕ → ℕ
+add64 a b = (a + b) % 2 ^ 64
+
+-- Two's-complement 64-bit modular subtraction: `(a - b) mod 2^64`.
+abbrev pub sub64 : ℕ → ℕ → ℕ
+sub64 a b = (a % 2 ^ 64 + (2 ^ 64 - b % 2 ^ 64)) % 2 ^ 64
+
+abbrev pub mul64 : ℕ → ℕ → ℕ
+mul64 a b = (a * b) % 2 ^ 64
+
+-- Unsigned 64-bit division; AArch64 `UDIV` returns 0 when the divisor is 0,
+-- matching `Prim.Native.Nat`'s `n / 0 ≡ 0`.
+abbrev pub udiv64 : ℕ → ℕ → ℕ
+udiv64 a b = (a % 2 ^ 64) / (b % 2 ^ 64)
+
+abbrev pub and64 : ℕ → ℕ → ℕ
+and64 a b = bit_and (a % 2 ^ 64) (b % 2 ^ 64)
+
+abbrev pub orr64 : ℕ → ℕ → ℕ
+orr64 a b = bit_or (a % 2 ^ 64) (b % 2 ^ 64)
+
+abbrev pub eor64 : ℕ → ℕ → ℕ
+eor64 a b = bit_xor (a % 2 ^ 64) (b % 2 ^ 64)
+
+-- ---- Bit-field extraction and insertion
+
+-- Extract `width` bits starting at bit index `lo`: `(x >> lo) & (2^width - 1)`.
+abbrev pub bits_slice : (x lo width : ℕ) → ℕ
+bits_slice x lo width = x / 2 ^ lo % 2 ^ width
+
+-- Bitmask with `width` ones starting at bit `lo`.
+abbrev pub field_mask : (lo width : ℕ) → ℕ
+field_mask lo width = (2 ^ width - 1) * 2 ^ lo
+
+-- Replace bits `[lo .. lo + width)` of a `w`-bit word `x` with `v % 2^width`.
+abbrev pub insert_field : (w x lo width v : ℕ) → ℕ
+insert_field w x lo width v =
+    bit_or (bit_and x (bit_not w (field_mask lo width))) (v % 2 ^ width * 2 ^ lo)
+
+-- `MOVK` helper: replace 16-bit lane `hw % 4` of 64-bit value `old` with `imm16 % 2^16`.
+abbrev pub movk_insert : (old imm16 hw : ℕ) → ℕ
+movk_insert old imm16 hw = insert_field 64 (u64 old) (16 * (hw % 4)) 16 imm16
+
+-- ---- Signed / unsigned 64-bit conversions & flag predicates
+
+-- True iff bit 63 of `u64 x` is 1 (negative in two's complement).
+abbrev pub is_neg64 : ℕ → Bool
+is_neg64 x = leb (2 ^ 63) (x % 2 ^ 64)
+
+-- Sign-extend a `width`-bit two's-complement value (`1 ≤ width ≤ 64`) to 64 bits.
+abbrev pub sign_extend : (width x : ℕ) → ℕ
+sign_extend width x =
+    let v = x % 2 ^ width in
+    let sign_bit = 2 ^ (width - 1) in
+    let hi_ones = 2 ^ 64 - 2 ^ width in cond (leb sign_bit v) (hi_ones + v) v
+
+-- ARM64 `SUBS` carry flag: C = 1 iff no unsigned borrow (`u64 b ≤ u64 a`).
+abbrev pub sub64_carry : ℕ → ℕ → Bool
+sub64_carry a b = leb (b % 2 ^ 64) (a % 2 ^ 64)
+
+-- ARM64 `SUBS` signed overflow flag: V = 1 iff sign(a) ≠ sign(b) and sign(a - b) ≠ sign(a).
+abbrev pub sub64_overflow : ℕ → ℕ → Bool
+sub64_overflow a b =
+    not (beq (is_neg64 a) (is_neg64 b)) && not (beq (is_neg64 (sub64 a b)) (is_neg64 a))
+
+-- ---- Bounds and idempotence lemmas
+
+pub mask_lt : (w n : ℕ) → mask w n < 2 ^ w
+mask_lt w n = mod-lt n (two-pow-pos w)
+
+pub u32_lt : (n : ℕ) → u32 n < 2 ^ 32
+u32_lt n = omega
+
+pub u64_lt : (n : ℕ) → u64 n < 2 ^ 64
+u64_lt n = omega
+
+pub u32_of_lt : (n : ℕ) → n < 2 ^ 32 → u32 n ≡ n
+u32_of_lt n h = omega
+
+pub u64_of_lt : (n : ℕ) → n < 2 ^ 64 → u64 n ≡ n
+u64_of_lt n h = omega
+
+pub u64_idem : (n : ℕ) → u64 (u64 n) ≡ u64 n
+u64_idem n = omega
+
+pub add64_lt : (a b : ℕ) → add64 a b < 2 ^ 64
+add64_lt a b = omega
+
+pub sub64_lt : (a b : ℕ) → sub64 a b < 2 ^ 64
+sub64_lt a b = omega
+
+pub mul64_lt : (a b : ℕ) → mul64 a b < 2 ^ 64
+mul64_lt a b = omega
+
+pub udiv64_lt : (a b : ℕ) → udiv64 a b < 2 ^ 64
+udiv64_lt a b = omega (div-le_self (a % 2 ^ 64) (b % 2 ^ 64))
+
+pub and64_lt : (a b : ℕ) → and64 a b < 2 ^ 64
+and64_lt a b = omega (bit_and-le_left (a % 2 ^ 64) (b % 2 ^ 64))
+
+pub orr64_lt : (a b : ℕ) → orr64 a b < 2 ^ 64
+orr64_lt a b = bit_or-lt-two-pow 64 (a % 2 ^ 64) (b % 2 ^ 64) omega omega
+
+pub eor64_lt : (a b : ℕ) → eor64 a b < 2 ^ 64
+eor64_lt a b = bit_xor-lt-two-pow 64 (a % 2 ^ 64) (b % 2 ^ 64) omega omega
+
+pub add64_u64_left : (a b : ℕ) → add64 (u64 a) b ≡ add64 a b
+add64_u64_left a b = mod-add-mod a (2 ^ 64) b
+
+pub add64_u64_right : (a b : ℕ) → add64 a (u64 b) ≡ add64 a b
+add64_u64_right a b = add-mod-mod a b (2 ^ 64)
+
+pub sub64_u64_left : (a b : ℕ) → sub64 (u64 a) b ≡ sub64 a b
+sub64_u64_left a b = ap (λ x. (x + (2 ^ 64 - b % 2 ^ 64)) % 2 ^ 64) (mod-mod a (2 ^ 64))
+
+pub sub64_u64_right : (a b : ℕ) → sub64 a (u64 b) ≡ sub64 a b
+sub64_u64_right a b = ap (λ x. (a % 2 ^ 64 + (2 ^ 64 - x)) % 2 ^ 64) (mod-mod b (2 ^ 64))
+
+pub mul64_u64_left : (a b : ℕ) → mul64 (u64 a) b ≡ mul64 a b
+mul64_u64_left a b = mod-mul-mod a b (2 ^ 64)
+
+pub mul64_u64_right : (a b : ℕ) → mul64 a (u64 b) ≡ mul64 a b
+mul64_u64_right a b = mul-mod-mod a b (2 ^ 64)
+
+pub orr64_zero_left : (b : ℕ) → orr64 0 b ≡ u64 b
+orr64_zero_left b = zero-bit_or (b % 2 ^ 64)
+
+-- ---- Bit-field extraction / insertion roundtrip lemmas
+
+pub bits_slice_lt : (x lo width : ℕ) → bits_slice x lo width < 2 ^ width
+bits_slice_lt x lo width = mod-lt (x / 2 ^ lo) (two-pow-pos width)
+
+pub bits_slice_insert_same : (w x lo width v : ℕ)
+    → lo + width ≤ w
+    → v < 2 ^ width
+    → bits_slice (insert_field w x lo width v) lo width ≡ v
+bits_slice_insert_same w x lo width v p q =
+    rw (← mod-eq_of_lt q) (eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf)
+
+pub bits_slice_insert_disjoint_lo : (w x lo1 w1 lo2 w2 v : ℕ)
+    → lo1 + w1 ≤ lo2
+    → lo2 + w2 ≤ w
+    → bits_slice (insert_field w x lo2 w2 v) lo1 w1 ≡ bits_slice x lo1 w1
+bits_slice_insert_disjoint_lo w x lo1 w1 lo2 w2 v p q =
+    eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub bits_slice_insert_disjoint_hi : (w x lo1 w1 lo2 w2 v : ℕ)
+    → lo2 + w2 ≤ lo1
+    → lo1 + w1 ≤ w
+    → bits_slice (insert_field w x lo2 w2 v) lo1 w1 ≡ bits_slice x lo1 w1
+bits_slice_insert_disjoint_hi w x lo1 w1 lo2 w2 v p q =
+    eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- ---- 64-bit constant reconstruction via MOVZ + 3x MOVK
+
+pub movk_lane1 : (n : ℕ) → movk_insert (n % 2 ^ 16) (n / 2 ^ 16 % 2 ^ 16) 1 ≡ n % 2 ^ 32
+movk_lane1 n = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub movk_lane2 : (n : ℕ) → movk_insert (n % 2 ^ 32) (n / 2 ^ 32 % 2 ^ 16) 2 ≡ n % 2 ^ 48
+movk_lane2 n = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub movk_lane3 : (n : ℕ) → movk_insert (n % 2 ^ 48) (n / 2 ^ 48 % 2 ^ 16) 3 ≡ u64 n
+movk_lane3 n = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- Full 4-instruction MOVZ/MOVK reconstruction equals `u64 n` for EVERY `n : ℕ`.
+pub reconstruct_u64 : (n : ℕ)
+    → movk_insert
+        (movk_insert (movk_insert (n % 2 ^ 16) (n / 2 ^ 16 % 2 ^ 16) 1) (n / 2 ^ 32 % 2 ^ 16) 2)
+        (n / 2 ^ 48 % 2 ^ 16)
+        3
+      ≡ u64 n
+reconstruct_u64 n =
+    ap (λ x. movk_insert (movk_insert x (n / 2 ^ 32 % 2 ^ 16) 2) (n / 2 ^ 48 % 2 ^ 16) 3)
+      (movk_lane1 n)
+    ∙ ap (λ x. movk_insert x (n / 2 ^ 48 % 2 ^ 16) 3) (movk_lane2 n)
+    ∙ movk_lane3 n
+
+-- ---- Sign extension for positive branch offsets
+
+pub sign_extend_pos : (width x : ℕ) → x < 2 ^ (width - 1) → 1 ≤ width → sign_extend width x ≡ x
+sign_extend_pos width x h wpos =
+    let lt_w : x < 2 ^ width = omega (two-pow-lt-two-pow (width - 1) width omega) in
+    rw (mod-eq_of_lt lt_w) grind_qf
+
+-- ---- Disjoint bit-field packing helper
+
+-- Pack `(hi << k) | lo` as `hi * 2 ^ k + lo` when `lo < 2 ^ k`.
+pub pack_or_eq_add : (k hi lo : ℕ) → lo < 2 ^ k → bit_or (hi * 2 ^ k) lo ≡ hi * 2 ^ k + lo
+pack_or_eq_add = mul-two-pow-bit_or
+
+-- Unsigned subtraction zero iff operands equal mod 2^64.
+pub sub64_eq_zero_iff_eq : (a b : ℕ) → eqb (sub64 a b) 0 ≡ eqb (u64 a) (u64 b)
+sub64_eq_zero_iff_eq a b = grind_qf

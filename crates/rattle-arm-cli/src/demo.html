@@ -1,0 +1,1064 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rattle-arm — Native AArch64 Demo Workbench</title>
+<style>
+  :root {
+    --bg: #0a0d12;
+    --bg-panel: #111621;
+    --bg-elev: #161d2b;
+    --bg-code: #0d111a;
+    --border: #222c3f;
+    --border-strong: #31405c;
+    --text: #e6edf7;
+    --text-muted: #8b9bb4;
+    --text-dim: #5c6c85;
+    --accent: #38bdf8;
+    --accent-dim: rgba(56, 189, 248, 0.12);
+    --green: #34d399;
+    --green-dim: rgba(52, 211, 153, 0.12);
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.12);
+    --red: #f87171;
+    --red-dim: rgba(248, 113, 113, 0.14);
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 20px 24px 48px;
+  }
+
+  /* Header Datasheet Bar */
+  .header {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 16px;
+    align-items: center;
+    padding: 18px 20px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    margin-bottom: 16px;
+  }
+
+  .brand {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .brand h1 {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elev);
+    color: var(--accent);
+  }
+
+  .tag.green { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: var(--green-dim); }
+  .tag.amber { color: var(--amber); border-color: rgba(245, 158, 11, 0.35); background: var(--amber-dim); }
+
+  .subtitle {
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  button {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elev);
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s, transform 0.05s;
+  }
+
+  button:hover { border-color: var(--accent); background: #1c2638; }
+  button:active { transform: translateY(1px); }
+
+  button.primary {
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  button.primary:hover { background: rgba(56, 189, 248, 0.22); }
+
+  /* Telemetry Strip */
+  .telemetry {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr)) 1.6fr;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+
+  @media (max-width: 1024px) {
+    .telemetry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .header { grid-template-columns: 1fr; }
+  }
+
+  .stat {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 68px;
+  }
+
+  .stat-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-dim);
+  }
+
+  .stat-val {
+    font-family: var(--mono);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+    margin-top: 2px;
+  }
+
+  .stat-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .spark-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .spark-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  #sparkline {
+    width: 100%;
+    height: 30px;
+    display: block;
+    margin-top: 4px;
+  }
+
+  /* Function Grid */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+
+  @media (max-width: 860px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .card.wide {
+    grid-column: span 2;
+  }
+
+  @media (max-width: 860px) {
+    .card.wide { grid-column: span 1; }
+  }
+
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .fn-name {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  .fn-sig {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    margin-left: 6px;
+  }
+
+  .latency-pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    color: var(--green);
+    white-space: nowrap;
+  }
+
+  .controls {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .field {
+    display: flex;
+    align-items: center;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    flex: 1 1 88px;
+    min-width: 0;
+  }
+
+  .field.grow { flex: 3 1 220px; }
+
+  .field label {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    padding: 6px 8px;
+    border-right: 1px solid var(--border);
+    background: #0f141f;
+    user-select: none;
+  }
+
+  .field input {
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13px;
+    padding: 6px 9px;
+  }
+
+  .field:focus-within { border-color: var(--accent); }
+
+  .output-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 11px;
+    border-radius: 6px;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    min-height: 36px;
+  }
+
+  .output-val {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--green);
+    word-break: break-all;
+  }
+
+  .output-val.err { color: var(--red); font-size: 12px; font-weight: 500; }
+
+  .output-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  /* Byte Diff Panel */
+  .byte-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 10px;
+    border-radius: 6px;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11px;
+    max-height: 170px;
+    overflow-y: auto;
+  }
+
+  .byte-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 3px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    min-width: 34px;
+  }
+
+  .byte-cell.changed {
+    border-color: rgba(52, 211, 153, 0.45);
+    background: var(--green-dim);
+  }
+
+  .byte-cell .idx { font-size: 9px; color: var(--text-dim); }
+  .byte-cell .hex { font-weight: 600; color: var(--text); }
+  .byte-cell.changed .hex { color: var(--green); }
+  .byte-cell .asc { font-size: 10px; color: var(--text-muted); }
+
+  /* Tabbed Inspector */
+  .inspector {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .tabs {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elev);
+  }
+
+  .tab-group {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .tab-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    padding: 6px 11px;
+  }
+
+  .tab-btn.active {
+    background: var(--bg-panel);
+    border-color: var(--border-strong);
+    color: var(--accent);
+  }
+
+  .tab-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .search-box {
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 5px 9px;
+    width: 210px;
+    outline: none;
+  }
+
+  .search-box:focus { border-color: var(--accent); }
+
+  .tab-pane {
+    display: none;
+    padding: 14px 16px;
+    background: var(--bg-code);
+  }
+
+  .tab-pane.active { display: block; }
+
+  pre.code-view {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    color: #d7e2f2;
+    max-height: 460px;
+    overflow: auto;
+    white-space: pre;
+    tab-size: 4;
+  }
+
+  /* Proof Summary Table */
+  .proof-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  @media (max-width: 720px) {
+    .proof-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  .proof-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+
+  .proof-table th, .proof-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .proof-table th {
+    color: var(--text-dim);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+
+  .proof-note {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+
+  .proof-note code {
+    font-family: var(--mono);
+    color: var(--accent);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="header">
+    <div class="brand">
+      <div class="brand-row">
+        <h1>rattle-arm // AArch64 Demo Workbench</h1>
+        <span class="tag" id="badge-target">loading...</span>
+        <span class="tag green" id="badge-proof">arm64-model: 279 decls · 0 axioms · 0 holes</span>
+      </div>
+      <div class="subtitle">
+        Native ARM64 machine code compiled from <code>examples/workbench.rt</code> via <a href="https://github.com/anthropics/rattle" target="_blank" rel="noreferrer" style="color:var(--accent);text-decoration:none">anthropics/rattle</a> <code>antt</code> + <code>rattle-arm</code> (zero external Rust crates, zero linker/assembler).
+      </div>
+    </div>
+    <div class="header-actions">
+      <button class="primary" id="btn-run-all">Run All 8 Benchmarks</button>
+    </div>
+  </header>
+
+  <section class="telemetry">
+    <div class="stat">
+      <span class="stat-label">Target Binary</span>
+      <span class="stat-val" id="stat-bin-size">--</span>
+      <span class="stat-sub" id="stat-format">--</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">AArch64 .text</span>
+      <span class="stat-val" id="stat-code-size">--</span>
+      <span class="stat-sub" id="stat-fn-count">--</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">Frontend (antt)</span>
+      <span class="stat-val" id="stat-fe-ms">--</span>
+      <span class="stat-sub">Rattle .rt -&gt; MIR</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">Backend (arm64)</span>
+      <span class="stat-val" id="stat-be-ms">--</span>
+      <span class="stat-sub">MIR -&gt; Mach-O / ELF64</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">Host Machine</span>
+      <span class="stat-val" id="stat-host">--</span>
+      <span class="stat-sub" id="stat-calls">0 native calls</span>
+    </div>
+    <div class="spark-card">
+      <div class="spark-head">
+        <span class="stat-label">Native Exec RTT Sparkline</span>
+        <span class="stat-sub" id="spark-stats">waiting...</span>
+      </div>
+      <svg id="sparkline" viewBox="0 0 240 30" preserveAspectRatio="none">
+        <polyline id="spark-line" fill="none" stroke="#38bdf8" stroke-width="1.8" points="" />
+      </svg>
+    </div>
+  </section>
+
+  <section class="grid">
+    <!-- 1. add -->
+    <div class="card">
+      <div class="card-head">
+        <div><span class="fn-name">add</span><span class="fn-sig">(x: u32, y: u32) -&gt; u32</span></div>
+        <span class="latency-pill" id="lat-add">--</span>
+      </div>
+      <div class="controls">
+        <div class="field"><label>x</label><input id="in-add-x" type="number" value="19" min="0"></div>
+        <div class="field"><label>y</label><input id="in-add-y" type="number" value="23" min="0"></div>
+        <button onclick="runAdd()">Run</button>
+      </div>
+      <div class="output-bar">
+        <span class="output-val" id="out-add">--</span>
+        <span class="output-meta">GET /api/add</span>
+      </div>
+    </div>
+
+    <!-- 2. fib -->
+    <div class="card">
+      <div class="card-head">
+        <div><span class="fn-name">fib</span><span class="fn-sig">(n: u32) -&gt; u32 (n &le; 47)</span></div>
+        <span class="latency-pill" id="lat-fib">--</span>
+      </div>
+      <div class="controls">
+        <div class="field"><label>n</label><input id="in-fib-n" type="number" value="30" min="0" max="47"></div>
+        <button onclick="runFib()">Run</button>
+      </div>
+      <div class="output-bar">
+        <span class="output-val" id="out-fib">--</span>
+        <span class="output-meta">GET /api/fib</span>
+      </div>
+    </div>
+
+    <!-- 3. gcd -->
+    <div class="card">
+      <div class="card-head">
+        <div><span class="fn-name">gcd</span><span class="fn-sig">(a: u32, b: u32) -&gt; u32</span></div>
+        <span class="latency-pill" id="lat-gcd">--</span>
+      </div>
+      <div class="controls">
+        <div class="field"><label>a</label><input id="in-gcd-a" type="number" value="1071" min="0"></div>
+        <div class="field"><label>b</label><input id="in-gcd-b" type="number" value="462" min="0"></div>
+        <button onclick="runGcd()">Run</button>
+      </div>
+      <div class="output-bar">
+        <span class="output-val" id="out-gcd">--</span>
+        <span class="output-meta">GET /api/gcd</span>
+      </div>
+    </div>
+
+    <!-- 4. is_prime -->
+    <div class="card">
+      <div class="card-head">
+        <div><span class="fn-name">is_prime</span><span class="fn-sig">(n: u32) -&gt; bool</span></div>
+        <span class="latency-pill" id="lat-prime">--</span>
+      </div>
+      <div class="controls">
+        <div class="field"><label>n</label><input id="in-prime-n" type="number" value="997" min="0"></div>
+        <button onclick="runPrime()">Run</button>
+      </div>
+      <div class="output-bar">
+        <span class="output-val" id="out-prime">--</span>
+        <span class="output-meta">GET /api/prime</span>
+      </div>
+    </div>
+
+    <!-- 5. collatz_steps -->
+    <div class="card">
+      <div class="card-head">
+        <div><span class="fn-name">collatz_steps</span><span class="fn-sig">(n: u32) -&gt; u32</span></div>
+        <span class="latency-pill" id="lat-collatz">--</span>
+      </div>
+      <div class="controls">
+        <div class="field"><label>n</label><input id="in-collatz-n" type="number" value="27" min="0" max="1000000"></div>
+        <button onclick="runCollatz()">Run</button>
+      </div>
+      <div class="output-bar">
+        <span class="output-val" id="out-collatz">--</span>
+        <span class="output-meta">GET /api/collatz</span>
+      </div>
+    </div>
+
+    <!-- 6. manhattan -->
+    <div class="card">
+      <div class="card-head">
+        <div><span class="fn-name">manhattan</span><span class="fn-sig">(Point, Point) -&gt; i32</span></div>
+        <span class="latency-pill" id="lat-manhattan">--</span>
+      </div>
+      <div class="controls">
+        <div class="field"><label>ax</label><input id="in-man-ax" type="number" value="-5"></div>
+        <div class="field"><label>ay</label><input id="in-man-ay" type="number" value="12"></div>
+        <div class="field"><label>bx</label><input id="in-man-bx" type="number" value="3"></div>
+        <div class="field"><label>by</label><input id="in-man-by" type="number" value="-4"></div>
+        <button onclick="runManhattan()">Run</button>
+      </div>
+      <div class="output-bar">
+        <span class="output-val" id="out-manhattan">--</span>
+        <span class="output-meta">GET /api/manhattan</span>
+      </div>
+    </div>
+
+    <!-- 7. fnv1a_32 -->
+    <div class="card wide">
+      <div class="card-head">
+        <div><span class="fn-name">fnv1a_32</span><span class="fn-sig">(base: *const u8, len: usize) -&gt; u32</span></div>
+        <span class="latency-pill" id="lat-hash">--</span>
+      </div>
+      <div class="controls">
+        <div class="field grow"><label>input</label><input id="in-hash" type="text" value="cloudflare" maxlength="200"></div>
+        <button onclick="runHash()">Hash</button>
+      </div>
+      <div class="output-bar">
+        <span class="output-val" id="out-hash">--</span>
+        <span class="output-meta" id="out-hash-hex">0x--------</span>
+      </div>
+      <div class="byte-strip" id="bytes-hash"></div>
+    </div>
+
+    <!-- 8. rot13 -->
+    <div class="card wide">
+      <div class="card-head">
+        <div><span class="fn-name">rot13</span><span class="fn-sig">(base: *mut u8, len: usize) -&gt; usize (in-place byte diff)</span></div>
+        <span class="latency-pill" id="lat-rot13">--</span>
+      </div>
+      <div class="controls">
+        <div class="field grow"><label>input</label><input id="in-rot13" type="text" value="Hello Rattle!" maxlength="200"></div>
+        <button onclick="runRot13()">Transform</button>
+      </div>
+      <div class="output-bar">
+        <span class="output-val" id="out-rot13">--</span>
+        <span class="output-meta">GET /api/rot13</span>
+      </div>
+      <div class="byte-strip" id="bytes-rot13"></div>
+    </div>
+  </section>
+
+  <!-- Tabbed Artifact & Proof Inspector -->
+  <section class="inspector">
+    <div class="tabs">
+      <div class="tab-group">
+        <button class="tab-btn active" data-tab="source">Rattle .rt Source</button>
+        <button class="tab-btn" data-tab="asm">Emitted ARMv8-A Assembly</button>
+        <button class="tab-btn" data-tab="header">Mach-O / ELF64 Header Hex</button>
+        <button class="tab-btn" data-tab="proofs">Formal arm64-model Proofs</button>
+      </div>
+      <div class="tab-tools">
+        <input class="search-box" id="asm-filter" type="text" placeholder="Filter asm (e.g. fib, svc, ret)" style="display:none">
+        <span class="stat-sub" id="inspector-meta">examples/workbench.rt</span>
+      </div>
+    </div>
+
+    <div class="tab-pane active" id="pane-source">
+      <pre class="code-view" id="view-source">Loading source...</pre>
+    </div>
+
+    <div class="tab-pane" id="pane-asm">
+      <pre class="code-view" id="view-asm">Click tab to load disassembly...</pre>
+    </div>
+
+    <div class="tab-pane" id="pane-header">
+      <pre class="code-view" id="view-header">Loading binary header...</pre>
+    </div>
+
+    <div class="tab-pane" id="pane-proofs">
+      <div class="proof-grid">
+        <div class="stat">
+          <span class="stat-label">AnTT Modules</span>
+          <span class="stat-val">7</span>
+          <span class="stat-sub">arm64-model/src/*.antt</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Declarations Admitted</span>
+          <span class="stat-val" style="color:var(--green)">279</span>
+          <span class="stat-sub">verdict: accepted</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Axioms / Holes</span>
+          <span class="stat-val" style="color:var(--green)">0 / 0</span>
+          <span class="stat-sub">antt check --no-cache</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Verified ISA Subset</span>
+          <span class="stat-val">20 instrs</span>
+          <span class="stat-sub">decode (encode i) &equiv; some i</span>
+        </div>
+      </div>
+
+      <table class="proof-table">
+        <thead>
+          <tr>
+            <th>Module</th>
+            <th>Formal Artifact / Theorem</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Bits.antt</code></td><td>Bitvector widths, two's-complement packing, mask &amp; shift lemmas</td><td style="color:var(--green)">admitted</td></tr>
+          <tr><td><code>Instr.antt</code></td><td>Typed AArch64 AST (SP/XZR separated, invertible conditions) + <code>decode (encode i) &equiv; some i</code></td><td style="color:var(--green)">admitted</td></tr>
+          <tr><td><code>State.antt</code></td><td>Small-step AArch64 machine state (registers, NZCV flags, memory, 4-byte PC alignment)</td><td style="color:var(--green)">admitted</td></tr>
+          <tr><td><code>Semantics.antt</code></td><td>Operational instruction semantics + Linux <code>svc #0</code> (<code>sys_write</code>, <code>sys_exit_group</code>)</td><td style="color:var(--green)">admitted</td></tr>
+          <tr><td><code>Compiler.antt</code></td><td>Structured AnTT IR -&gt; AArch64 lowering + <code>compile_prog_all_u32</code> (all emitted words &lt; 2<sup>32</sup>)</td><td style="color:var(--green)">admitted</td></tr>
+          <tr><td><code>Refinement.antt</code></td><td>End-to-end simulation &amp; trace refinement (<code>IsCompiledFrom</code>) against small-step AArch64 machine</td><td style="color:var(--green)">admitted</td></tr>
+          <tr><td><code>Lib.antt</code></td><td>Top-level re-exports and entry verification harness</td><td style="color:var(--green)">admitted</td></tr>
+        </tbody>
+      </table>
+
+      <div class="proof-note">
+        <strong>Honest Verification Boundary:</strong> <code>arm64-model/</code> is checked by Anthropic's <code>antt</code> kernel (0 axioms, 0 holes) for its modeled structured IR compiler. This live workbench runs the separate Rust MIR -&gt; AArch64 production compiler (<code>crates/</code>), validated via byte-for-byte <code>/usr/bin/as -arch arm64</code> oracles, Mach-O <code>codesign -v --strict</code>, and native macOS + Linux ARM64 execution.
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  const rttHistory = [];
+  let totalCalls = 0;
+  let fullAsmText = null;
+  let totalAsmLines = 0;
+
+  function fmtBytes(n) {
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
+    return n + ' B';
+  }
+
+  function fmtDurationUs(us) {
+    if (us >= 1000) return (us / 1000).toFixed(2) + ' ms';
+    return us + ' \u00b5s';
+  }
+
+  function recordLatency(us) {
+    totalCalls += 1;
+    document.getElementById('stat-calls').textContent = totalCalls + ' native call' + (totalCalls === 1 ? '' : 's');
+    rttHistory.push(us);
+    if (rttHistory.length > 32) rttHistory.shift();
+
+    const min = Math.min(...rttHistory);
+    const max = Math.max(...rttHistory);
+    const avg = Math.round(rttHistory.reduce((a, b) => a + b, 0) / rttHistory.length);
+    document.getElementById('spark-stats').textContent =
+      'last ' + fmtDurationUs(us) + ' \u00b7 avg ' + fmtDurationUs(avg) + ' \u00b7 min ' + fmtDurationUs(min);
+
+    const w = 240, h = 30, pad = 3;
+    const span = Math.max(1, max - min);
+    const pts = rttHistory.map((v, i) => {
+      const x = rttHistory.length === 1 ? w / 2 : (i / (rttHistory.length - 1)) * (w - pad * 2) + pad;
+      const y = h - pad - ((v - min) / span) * (h - pad * 2);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    document.getElementById('spark-line').setAttribute('points', pts);
+  }
+
+  function setResult(outId, latId, text, us, isErr) {
+    const outEl = document.getElementById(outId);
+    outEl.textContent = text;
+    outEl.className = isErr ? 'output-val err' : 'output-val';
+    if (!isErr && typeof us === 'number') {
+      document.getElementById(latId).textContent = fmtDurationUs(us);
+      recordLatency(us);
+    } else if (isErr) {
+      document.getElementById(latId).textContent = 'err';
+    }
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(path);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function asciiLabel(hexByte) {
+    const code = parseInt(hexByte, 16);
+    if (code >= 32 && code <= 126) return String.fromCharCode(code);
+    return '.';
+  }
+
+  function renderHashBytes(hexStr) {
+    const el = document.getElementById('bytes-hash');
+    el.innerHTML = '';
+    const bytes = hexStr ? hexStr.trim().split(/\s+/).filter(Boolean) : [];
+    if (bytes.length === 0) {
+      el.textContent = '(empty input — FNV-1a offset basis 0x811c9dc5)';
+      return;
+    }
+    bytes.forEach((b, i) => {
+      const cell = document.createElement('div');
+      cell.className = 'byte-cell';
+      cell.innerHTML = '<span class="idx">' + i + '</span><span class="hex">' + b + '</span><span class="asc"></span>';
+      cell.querySelector('.asc').textContent = asciiLabel(b);
+      el.appendChild(cell);
+    });
+  }
+
+  function renderRot13Diff(beforeHex, afterHex) {
+    const el = document.getElementById('bytes-rot13');
+    el.innerHTML = '';
+    const before = beforeHex ? beforeHex.trim().split(/\s+/).filter(Boolean) : [];
+    const after = afterHex ? afterHex.trim().split(/\s+/).filter(Boolean) : [];
+    if (before.length === 0) {
+      el.textContent = '(empty input)';
+      return;
+    }
+    before.forEach((b, i) => {
+      const a = after[i] || b;
+      const changed = b !== a;
+      const cell = document.createElement('div');
+      cell.className = changed ? 'byte-cell changed' : 'byte-cell';
+      const idx = document.createElement('span');
+      idx.className = 'idx';
+      idx.textContent = i;
+      const hex = document.createElement('span');
+      hex.className = 'hex';
+      hex.textContent = changed ? (b + '\u2192' + a) : b;
+      const asc = document.createElement('span');
+      asc.className = 'asc';
+      asc.textContent = changed ? (asciiLabel(b) + '\u2192' + asciiLabel(a)) : asciiLabel(b);
+      cell.append(idx, hex, asc);
+      el.appendChild(cell);
+    });
+  }
+
+  async function runAdd() {
+    try {
+      const x = document.getElementById('in-add-x').value;
+      const y = document.getElementById('in-add-y').value;
+      const d = await apiGet('/api/add?x=' + encodeURIComponent(x) + '&y=' + encodeURIComponent(y));
+      setResult('out-add', 'lat-add', String(d.result), d.execUs, false);
+    } catch (e) { setResult('out-add', 'lat-add', e.message, null, true); }
+  }
+
+  async function runFib() {
+    try {
+      const n = document.getElementById('in-fib-n').value;
+      const d = await apiGet('/api/fib?n=' + encodeURIComponent(n));
+      setResult('out-fib', 'lat-fib', d.result.toLocaleString(), d.execUs, false);
+    } catch (e) { setResult('out-fib', 'lat-fib', e.message, null, true); }
+  }
+
+  async function runGcd() {
+    try {
+      const a = document.getElementById('in-gcd-a').value;
+      const b = document.getElementById('in-gcd-b').value;
+      const d = await apiGet('/api/gcd?a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b));
+      setResult('out-gcd', 'lat-gcd', String(d.result), d.execUs, false);
+    } catch (e) { setResult('out-gcd', 'lat-gcd', e.message, null, true); }
+  }
+
+  async function runPrime() {
+    try {
+      const n = document.getElementById('in-prime-n').value;
+      const d = await apiGet('/api/prime?n=' + encodeURIComponent(n));
+      setResult('out-prime', 'lat-prime', d.isPrime ? 'true (PRIME)' : 'false (COMPOSITE)', d.execUs, false);
+    } catch (e) { setResult('out-prime', 'lat-prime', e.message, null, true); }
+  }
+
+  async function runCollatz() {
+    try {
+      const n = document.getElementById('in-collatz-n').value;
+      const d = await apiGet('/api/collatz?n=' + encodeURIComponent(n));
+      setResult('out-collatz', 'lat-collatz', d.steps + ' steps', d.execUs, false);
+    } catch (e) { setResult('out-collatz', 'lat-collatz', e.message, null, true); }
+  }
+
+  async function runManhattan() {
+    try {
+      const ax = document.getElementById('in-man-ax').value;
+      const ay = document.getElementById('in-man-ay').value;
+      const bx = document.getElementById('in-man-bx').value;
+      const by = document.getElementById('in-man-by').value;
+      const d = await apiGet(
+        '/api/manhattan?ax=' + encodeURIComponent(ax) +
+        '&ay=' + encodeURIComponent(ay) +
+        '&bx=' + encodeURIComponent(bx) +
+        '&by=' + encodeURIComponent(by)
+      );
+      setResult('out-manhattan', 'lat-manhattan', String(d.distance), d.execUs, false);
+    } catch (e) { setResult('out-manhattan', 'lat-manhattan', e.message, null, true); }
+  }
+
+  async function runHash() {
+    try {
+      const input = document.getElementById('in-hash').value;
+      const d = await apiGet('/api/hash?input=' + encodeURIComponent(input));
+      setResult('out-hash', 'lat-hash', String(d.hash), d.execUs, false);
+      document.getElementById('out-hash-hex').textContent = d.hex;
+      renderHashBytes(d.inputHex);
+    } catch (e) {
+      setResult('out-hash', 'lat-hash', e.message, null, true);
+      document.getElementById('out-hash-hex').textContent = 'error';
+    }
+  }
+
+  async function runRot13() {
+    try {
+      const input = document.getElementById('in-rot13').value;
+      const d = await apiGet('/api/rot13?input=' + encodeURIComponent(input));
+      setResult('out-rot13', 'lat-rot13', d.output === '' ? '(empty)' : d.output, d.execUs, false);
+      renderRot13Diff(d.beforeHex, d.afterHex);
+    } catch (e) { setResult('out-rot13', 'lat-rot13', e.message, null, true); }
+  }
+
+  async function runAll() {
+    await runAdd();
+    await runFib();
+    await runGcd();
+    await runPrime();
+    await runCollatz();
+    await runManhattan();
+    await runHash();
+    await runRot13();
+  }
+
+  function numberLines(text) {
+    return text.split('\n').map((line, i) => String(i + 1).padStart(4, ' ') + ' | ' + line).join('\n');
+  }
+
+  async function loadAsm() {
+    if (fullAsmText !== null) return;
+    const view = document.getElementById('view-asm');
+    view.textContent = 'Loading emitted ARMv8-A disassembly...';
+    try {
+      const d = await apiGet('/api/asm');
+      fullAsmText = d.asm;
+      totalAsmLines = d.lines;
+      applyAsmFilter();
+    } catch (e) {
+      view.textContent = 'Failed to load assembly: ' + e.message;
+    }
+  }
+
+  function applyAsmFilter() {
+    if (fullAsmText === null) return;
+    const q = document.getElementById('asm-filter').value.trim().toLowerCase();
+    const view = document.getElementById('view-asm');
+    const meta = document.getElementById('inspector-meta');
+    if (!q) {
+      view.textContent = fullAsmText;
+      meta.textContent = totalAsmLines.toLocaleString() + ' lines of ARMv8-A assembly';
+      return;
+    }
+    const matched = fullAsmText.split('\n').filter(l => l.toLowerCase().includes(q));
+    view.textContent = matched.join('\n') || '(no matching assembly lines)';
+    meta.textContent = matched.length.toLocaleString() + ' / ' + totalAsmLines.toLocaleString() + ' matching lines';
+  }
+
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.tab;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + tab));
+      const filterEl = document.getElementById('asm-filter');
+      const metaEl = document.getElementById('inspector-meta');
+      filterEl.style.display = tab === 'asm' ? 'inline-block' : 'none';
+      if (tab === 'source') metaEl.textContent = 'examples/workbench.rt';
+      if (tab === 'header') metaEl.textContent = 'First 512 bytes of emitted native executable';
+      if (tab === 'proofs') metaEl.textContent = 'arm64-model (AnTT dependent type theory)';
+      if (tab === 'asm') {
+        loadAsm();
+        if (fullAsmText !== null) applyAsmFilter();
+      }
+    });
+  });
+
+  document.getElementById('asm-filter').addEventListener('input', applyAsmFilter);
+  document.getElementById('btn-run-all').addEventListener('click', runAll);
+
+  // Enter-to-run on inputs
+  const bindings = [
+    [['in-add-x', 'in-add-y'], runAdd],
+    [['in-fib-n'], runFib],
+    [['in-gcd-a', 'in-gcd-b'], runGcd],
+    [['in-prime-n'], runPrime],
+    [['in-collatz-n'], runCollatz],
+    [['in-man-ax', 'in-man-ay', 'in-man-bx', 'in-man-by'], runManhattan],
+    [['in-hash'], runHash],
+    [['in-rot13'], runRot13],
+  ];
+  bindings.forEach(([ids, fn]) => {
+    ids.forEach(id => {
+      document.getElementById(id).addEventListener('keydown', e => {
+        if (e.key === 'Enter') fn();
+      });
+    });
+  });
+
+  async function init() {
+    try {
+      const info = await apiGet('/api/info');
+      document.getElementById('badge-target').textContent = info.target;
+      document.getElementById('stat-bin-size').textContent = fmtBytes(info.binaryBytes);
+      document.getElementById('stat-format').textContent = info.format;
+      document.getElementById('stat-code-size').textContent = fmtBytes(info.codeBytes);
+      document.getElementById('stat-fn-count').textContent = info.functionCount + ' MIR functions';
+      document.getElementById('stat-fe-ms').textContent = info.frontendMs.toFixed(1) + ' ms';
+      document.getElementById('stat-be-ms').textContent = info.backendMs.toFixed(2) + ' ms';
+      document.getElementById('stat-host').textContent = info.hostOs + '/' + info.hostArch;
+      document.getElementById('view-source').textContent = numberLines(info.source);
+      document.getElementById('view-header').textContent = info.headerHex;
+      await runAll();
+    } catch (e) {
+      document.getElementById('view-source').textContent = 'Failed to initialize workbench: ' + e.message;
+    }
+  }
+
+  init();
+</script>
+</body>
+</html>

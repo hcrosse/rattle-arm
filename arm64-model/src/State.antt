@@ -1,0 +1,420 @@
+-- Formal AArch64 architectural state: registers (X0..X30, SP/XZR), condition codes,
+-- NZCV flags, byte-addressed little-endian memory, Linux syscall events, execution
+-- status (`running | exited code | faulted`), and CPU state.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from arm64.Bits use add64, is_neg64, sub64, sub64_carry, sub64_eq_zero_iff_eq, sub64_overflow, u64
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- Registers (5-bit architectural encoding: 0..30 are X0..X30; 31 is XZR or SP by opcode)
+
+abbrev pub Reg : Type 0
+Reg = ℕ
+
+abbrev pub is_reg : Reg → Type 0
+is_reg r = r < 32
+
+abbrev pub X0 : Reg
+X0 = 0
+
+abbrev pub X1 : Reg
+X1 = 1
+
+abbrev pub X2 : Reg
+X2 = 2
+
+abbrev pub X3 : Reg
+X3 = 3
+
+abbrev pub X4 : Reg
+X4 = 4
+
+abbrev pub X5 : Reg
+X5 = 5
+
+abbrev pub X6 : Reg
+X6 = 6
+
+abbrev pub X7 : Reg
+X7 = 7
+
+abbrev pub X8 : Reg
+X8 = 8
+
+abbrev pub X9 : Reg
+X9 = 9
+
+abbrev pub X10 : Reg
+X10 = 10
+
+abbrev pub X11 : Reg
+X11 = 11
+
+abbrev pub X12 : Reg
+X12 = 12
+
+abbrev pub X13 : Reg
+X13 = 13
+
+abbrev pub X14 : Reg
+X14 = 14
+
+abbrev pub X15 : Reg
+X15 = 15
+
+abbrev pub X16 : Reg
+X16 = 16
+
+abbrev pub X17 : Reg
+X17 = 17
+
+abbrev pub X18 : Reg
+X18 = 18
+
+abbrev pub X19 : Reg
+X19 = 19
+
+abbrev pub X20 : Reg
+X20 = 20
+
+abbrev pub X21 : Reg
+X21 = 21
+
+abbrev pub X22 : Reg
+X22 = 22
+
+abbrev pub X23 : Reg
+X23 = 23
+
+abbrev pub X24 : Reg
+X24 = 24
+
+abbrev pub X25 : Reg
+X25 = 25
+
+abbrev pub X26 : Reg
+X26 = 26
+
+abbrev pub X27 : Reg
+X27 = 27
+
+abbrev pub X28 : Reg
+X28 = 28
+
+abbrev pub X29 : Reg
+X29 = 29
+
+abbrev pub X30 : Reg
+X30 = 30
+
+abbrev pub FP : Reg
+FP = 29
+
+abbrev pub LR : Reg
+LR = 30
+
+abbrev pub XZR : Reg
+XZR = 31
+
+abbrev pub SP : Reg
+SP = 31
+
+-- ---- Condition codes (ARMv8-A 4-bit encodings, matching rattle-arm-isa)
+
+pub data Cond : Type 0 where
+  Eq Ne Hs Lo Mi Pl Vs Vc Hi Ls Ge Lt Gt Le Al : Cond
+
+abbrev pub cond_encode : Cond → ℕ
+cond_encode Eq = 0
+cond_encode Ne = 1
+cond_encode Hs = 2
+cond_encode Lo = 3
+cond_encode Mi = 4
+cond_encode Pl = 5
+cond_encode Vs = 6
+cond_encode Vc = 7
+cond_encode Hi = 8
+cond_encode Ls = 9
+cond_encode Ge = 10
+cond_encode Lt = 11
+cond_encode Gt = 12
+cond_encode Le = 13
+cond_encode Al = 14
+
+abbrev pub cond_decode : ℕ → Option Cond
+cond_decode = get_elem? [ Eq, Ne, Hs, Lo, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le, Al ]
+
+pub cond_encode_lt : (c : Cond) → cond_encode c < 16
+cond_encode_lt Eq = omega
+cond_encode_lt Ne = omega
+cond_encode_lt Hs = omega
+cond_encode_lt Lo = omega
+cond_encode_lt Mi = omega
+cond_encode_lt Pl = omega
+cond_encode_lt Vs = omega
+cond_encode_lt Vc = omega
+cond_encode_lt Hi = omega
+cond_encode_lt Ls = omega
+cond_encode_lt Ge = omega
+cond_encode_lt Lt = omega
+cond_encode_lt Gt = omega
+cond_encode_lt Le = omega
+cond_encode_lt Al = omega
+
+pub cond_decode-cond_encode : (c : Cond) → cond_decode (cond_encode c) ≡ some c
+cond_decode-cond_encode Eq = refl
+cond_decode-cond_encode Ne = refl
+cond_decode-cond_encode Hs = refl
+cond_decode-cond_encode Lo = refl
+cond_decode-cond_encode Mi = refl
+cond_decode-cond_encode Pl = refl
+cond_decode-cond_encode Vs = refl
+cond_decode-cond_encode Vc = refl
+cond_decode-cond_encode Hi = refl
+cond_decode-cond_encode Ls = refl
+cond_decode-cond_encode Ge = refl
+cond_decode-cond_encode Lt = refl
+cond_decode-cond_encode Gt = refl
+cond_decode-cond_encode Le = refl
+cond_decode-cond_encode Al = refl
+
+-- ---- NZCV processor condition flags
+
+pub record Flags : Type 0 where
+  pub flag_n : Bool
+  pub flag_z : Bool
+  pub flag_c : Bool
+  pub flag_v : Bool
+
+abbrev pub flags_zero : Flags
+flags_zero = record { flag_n = false; flag_z = false; flag_c = false; flag_v = false }
+
+-- ARMv8-A ConditionHolds(cond) predicate on NZCV flags.
+abbrev pub eval_cond : Cond → Flags → Bool
+eval_cond Eq f = f.flag_z
+eval_cond Ne f = not f.flag_z
+eval_cond Hs f = f.flag_c
+eval_cond Lo f = not f.flag_c
+eval_cond Mi f = f.flag_n
+eval_cond Pl f = not f.flag_n
+eval_cond Vs f = f.flag_v
+eval_cond Vc f = not f.flag_v
+eval_cond Hi f = f.flag_c && not f.flag_z
+eval_cond Ls f = not f.flag_c || f.flag_z
+eval_cond Ge f = beq f.flag_n f.flag_v
+eval_cond Lt f = not (beq f.flag_n f.flag_v)
+eval_cond Gt f = not f.flag_z && beq f.flag_n f.flag_v
+eval_cond Le f = f.flag_z || not (beq f.flag_n f.flag_v)
+eval_cond Al f = true
+
+-- NZCV flags produced by 64-bit `SUBS`/`CMP` (`a - b`).
+abbrev pub subs_flags : ℕ → ℕ → Flags
+subs_flags a b = record {
+  flag_n = is_neg64 (sub64 a b);
+  flag_z = eqb (sub64 a b) 0;
+  flag_c = sub64_carry a b;
+  flag_v = sub64_overflow a b;
+}
+
+pub eval_cond_eq_subs : (a b : ℕ) → eval_cond Eq (subs_flags a b) ≡ eqb (u64 a) (u64 b)
+eval_cond_eq_subs a b = sub64_eq_zero_iff_eq a b
+
+pub eval_cond_ne_subs : (a b : ℕ) → eval_cond Ne (subs_flags a b) ≡ not (eqb (u64 a) (u64 b))
+eval_cond_ne_subs a b = ap not (sub64_eq_zero_iff_eq a b)
+
+pub eval_cond_hs_subs : (a b : ℕ) → eval_cond Hs (subs_flags a b) ≡ leb (u64 b) (u64 a)
+eval_cond_hs_subs a b = refl
+
+pub eval_cond_lo_subs : (a b : ℕ) → eval_cond Lo (subs_flags a b) ≡ ltb (u64 a) (u64 b)
+eval_cond_lo_subs a b = grind_qf
+
+pub eval_cond_lt_subs : (a b : ℕ)
+    → eval_cond Lt (subs_flags a b) ≡ ltb ((u64 a + 2 ^ 63) % 2 ^ 64) ((u64 b + 2 ^ 63) % 2 ^ 64)
+eval_cond_lt_subs a b = grind_qf
+
+-- ---- Byte-addressed little-endian memory model
+
+abbrev pub Memory : Type 0
+Memory = ℕ → ℕ
+
+abbrev pub empty_mem : Memory
+empty_mem _ = 0
+
+abbrev pub read_byte : Memory → ℕ → ℕ
+read_byte m addr = m addr % 256
+
+-- Little-endian 64-bit load across 8 consecutive bytes.
+abbrev pub read64 : Memory → ℕ → ℕ
+read64 m a =
+    read_byte m a
+    + read_byte m (a + 1) * 2 ^ 8
+    + read_byte m (a + 2) * 2 ^ 16
+    + read_byte m (a + 3) * 2 ^ 24
+    + read_byte m (a + 4) * 2 ^ 32
+    + read_byte m (a + 5) * 2 ^ 40
+    + read_byte m (a + 6) * 2 ^ 48
+    + read_byte m (a + 7) * 2 ^ 56
+
+-- Little-endian 64-bit store across 8 consecutive bytes `[addr .. addr + 8)`.
+abbrev pub write64 : Memory → ℕ → ℕ → Memory
+write64 m addr val a =
+    cond (leb addr a && ltb a (addr + 8)) (val / 2 ^ (8 * (a - addr)) % 256) (m a)
+
+-- Read `len` consecutive bytes starting at `addr` (used by Linux `write` syscall).
+unfoldable pub read_bytes : Memory → ℕ → ℕ → List ℕ
+read_bytes m addr zero = []
+read_bytes m addr (suc n) = read_byte m addr ∷ read_bytes m (addr + 1) n
+
+pub read64_lt : (m : Memory) (addr : ℕ) → read64 m addr < 2 ^ 64
+read64_lt m addr = omega
+
+pub read_byte_write64_outside : (m : Memory) (addr val a : ℕ)
+    → ((a < addr) ⊎ (addr + 8 ≤ a))
+    → read_byte (write64 m addr val) a ≡ read_byte m a
+read_byte_write64_outside m addr val a (inl h) = grind_qf
+read_byte_write64_outside m addr val a (inr h) = grind_qf
+
+read_byte_write64_lane : (m : Memory) (addr val k : ℕ)
+    → k < 8
+    → read_byte (write64 m addr val) (addr + k) ≡ val / 2 ^ (8 * k) % 256
+read_byte_write64_lane m addr val k h =
+    let diff : addr + k - addr ≡ k = omega in
+    let in_range : (leb addr (addr + k) && ltb (addr + k) (addr + 8)) ≡ true = grind_qf in
+    rw (in_range, diff) omega
+
+-- Fundamental read-after-write lemma at the same 64-bit address.
+pub read64-write64_same : (m : Memory) (addr val : ℕ) → read64 (write64 m addr val) addr ≡ u64 val
+read64-write64_same m addr val =
+    let a0 : addr ≡ addr + 0 = omega in
+    let b0 : read_byte (write64 m addr val) addr ≡ val % 256 =
+      ap (read_byte (write64 m addr val)) a0 ∙ read_byte_write64_lane m addr val 0 omega ∙ omega in
+    let b1 = read_byte_write64_lane m addr val 1 omega in
+    let b2 = read_byte_write64_lane m addr val 2 omega in
+    let b3 = read_byte_write64_lane m addr val 3 omega in
+    let b4 = read_byte_write64_lane m addr val 4 omega in
+    let b5 = read_byte_write64_lane m addr val 5 omega in
+    let b6 = read_byte_write64_lane m addr val 6 omega in
+    let b7 = read_byte_write64_lane m addr val 7 omega in omega (b0, b1, b2, b3, b4, b5, b6, b7)
+
+-- Fundamental read-after-write lemma at disjoint 64-bit addresses.
+pub read64_write64_disjoint : (m : Memory) (a1 a2 val : ℕ)
+    → ((a1 + 8 ≤ a2) ⊎ (a2 + 8 ≤ a1))
+    → read64 (write64 m a1 val) a2 ≡ read64 m a2
+read64_write64_disjoint m a1 a2 val (inl h) = grind_qf
+read64_write64_disjoint m a1 a2 val (inr h) = grind_qf
+
+pub read_bytes_ext : (m1 m2 : Memory) (addr len : ℕ)
+    → ((a : ℕ) → addr ≤ a → a < addr + len → read_byte m1 a ≡ read_byte m2 a)
+    → read_bytes m1 addr len ≡ read_bytes m2 addr len
+unfolding read_bytes
+read_bytes_ext m1 m2 addr zero h = refl
+read_bytes_ext m1 m2 addr (suc n) h =
+    let hd = h addr omega omega in
+    let tl = read_bytes_ext m1 m2 (addr + 1) n λ a p q. h a omega omega in
+    ap (λ x. x ∷ read_bytes m1 (addr + 1) n) hd ∙ ap (λ xs. read_byte m2 addr ∷ xs) tl
+
+-- ---- Linux AArch64 syscall trace events & execution status
+
+-- Linux `exit_group` reports an 8-bit exit status (`code % 256`) in `ev_exit`
+-- and `exited`, while register `X0` retains its full 64-bit value.
+pub data Event : Type 0 where
+  ev_write : (fd : ℕ) (bytes : List ℕ) → Event
+  ev_exit : (code : ℕ) → Event
+
+-- Execution status distinguishing normal execution, clean `exit_group`, and
+-- architectural faults (unaligned/unmapped PC, illegal instruction, unsupported `svc`).
+pub data RunStatus : Type 0 where
+  running : RunStatus
+  exited : (code : ℕ) → RunStatus
+  faulted : RunStatus
+
+-- ---- Full AArch64 architectural CPU state
+
+pub record CpuState : Type 0 where
+  pub regs : ℕ → ℕ
+  pub sp : ℕ
+  pub pc : ℕ
+  pub flags : Flags
+  pub mem : Memory
+  pub status : RunStatus
+  pub trace : List Event
+
+abbrev pub init_cpu : (sp_init pc_init : ℕ) → Memory → CpuState
+init_cpu sp_init pc_init mem_init = record {
+  regs = λ _. 0;
+  sp = u64 sp_init;
+  pc = u64 pc_init;
+  flags = flags_zero;
+  mem = mem_init;
+  status = running;
+  trace = [];
+}
+
+-- Register read/write interpreting register 31 as XZR (reads 0, discards writes).
+-- Updating only `regs` preserves `sp`, `pc`, `flags`, `mem`, `status`, and `trace` definitionally.
+abbrev pub read_zr : CpuState → Reg → ℕ
+read_zr s r = cond (ltb r 31) (u64 (s.regs r)) 0
+
+abbrev pub write_zr : Reg → ℕ → CpuState → CpuState
+write_zr r v s = record s { regs = cond (ltb r 31) (λ k. cond (eqb k r) (u64 v) (s.regs k)) s.regs }
+
+-- Register read/write interpreting register 31 as SP (for ADD/SUB imm and LDR/STR base).
+abbrev pub read_sp : CpuState → Reg → ℕ
+read_sp s r = cond (ltb r 31) (u64 (s.regs r)) (u64 s.sp)
+
+abbrev pub write_sp : Reg → ℕ → CpuState → CpuState
+write_sp r v s = record s {
+  regs = cond (ltb r 31) (λ k. cond (eqb k r) (u64 v) (s.regs k)) s.regs;
+  sp = cond (ltb r 31) s.sp (u64 v);
+}
+
+abbrev pub advance_pc : CpuState → CpuState
+advance_pc s = record s { pc = add64 s.pc 4 }
+
+abbrev pub set_pc : ℕ → CpuState → CpuState
+set_pc new_pc s = record s { pc = u64 new_pc }
+
+abbrev pub set_flags : Flags → CpuState → CpuState
+set_flags f s = record s { flags = f }
+
+abbrev pub set_mem : Memory → CpuState → CpuState
+set_mem m s = record s { mem = m }
+
+abbrev pub append_event : Event → CpuState → CpuState
+append_event ev s = record s { trace = s.trace ++ [ ev ] }
+
+-- ---- Register file read-after-write lemmas
+
+pub read_zr_lt : (s : CpuState) (r : Reg) → read_zr s r < 2 ^ 64
+read_zr_lt s r = grind_qf
+
+pub read_zr_xzr : (s : CpuState) → read_zr s XZR ≡ 0
+read_zr_xzr s = refl
+
+pub write_zr_xzr : (s : CpuState) (v : ℕ) → write_zr XZR v s ≡ s
+write_zr_xzr s v = refl
+
+pub read_zr_write_zr_same : (s : CpuState) (r v : ℕ) → r < 31 → read_zr (write_zr r v s) r ≡ u64 v
+read_zr_write_zr_same s r v h = grind_qf
+
+pub read_zr_write_zr_other :
+    (s : CpuState) (r1 r2 v : ℕ) → r1 ≢ r2 → read_zr (write_zr r1 v s) r2 ≡ read_zr s r2
+read_zr_write_zr_other s r1 r2 v h = grind_qf
+
+pub read_sp_lt : (s : CpuState) (r : Reg) → read_sp s r < 2 ^ 64
+read_sp_lt s r = grind_qf
+
+pub read_sp_sp : (s : CpuState) → read_sp s SP ≡ u64 s.sp
+read_sp_sp s = refl
+
+pub read_sp_reg : (s : CpuState) (r : Reg) → r < 31 → read_sp s r ≡ read_zr s r
+read_sp_reg s r h = grind_qf
+
+pub read_sp_write_sp_sp : (s : CpuState) (v : ℕ) → read_sp (write_sp SP v s) SP ≡ u64 v
+read_sp_write_sp_sp s v = omega
